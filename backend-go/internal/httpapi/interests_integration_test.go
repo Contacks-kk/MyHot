@@ -36,6 +36,7 @@ func TestInterestsHTTPRoundTripIntegration(t *testing.T) {
 		}
 	}
 	server := New(config.Config{PublicURL: "http://localhost"}, pool, orm, map[string]interests.Entity{"openai": {Name: "OpenAI"}, "google": {Name: "Google"}})
+	attachTestRedis(t, server)
 	clients := []authClient{{handler: server.Handler()}, {handler: server.Handler()}}
 	anonymous := authClient{handler: server.Handler()}
 	anonymous.request(t, "GET", "/api/me/interests", nil, 401)
