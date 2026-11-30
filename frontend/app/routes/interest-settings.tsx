@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLoaderData } from "react-router";
+import { beijingDate } from "@aihot/contracts/time";
 import { BackLink } from "../components/ui/BackLink";
+import { followToggleButtonClass } from "../components/ui/Controls";
 import type { Screen } from "../components/shell/screens";
 import type { Route } from "./+types/interest-settings";
 import { IconSearch } from "../components/icons";
@@ -24,19 +26,31 @@ interface Label {
   lastEvidenceAt?: string;
 }
 
+/** Format an ISO instant as concise Beijing MM/DD without SSR hydration mismatch. */
+function formatShortBeijingDate(iso?: string): string {
+  if (!iso) {
+    return "";
+  }
+
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) {
+    return "";
+  }
+
+  return beijingDate(ts).slice(5).replace("-", "/");
+}
+
 /** Load the user's saved preferences and subscription-scoped label directory. */
 export async function loader({ request }: Route.LoaderArgs) {
-  const [user, interests, catalog, subscriptions] = await Promise.all([
+  const [user, interests, catalog] = await Promise.all([
     userApiMe(request),
     userApiGet<{ keywords: string[]; entityIds: string[]; labelIds: string[] }>(request, "/api/me/interests"),
     userApiGet<{ labels: Label[] }>(request, "/api/me/labels"),
-    userApiGet<{ sources: { id: number; name: string; enabled: boolean; filterMode: "label" | "all"; tags: string[] }[] }>(request, "/api/me/sources"),
   ]);
   return {
     csrfToken: user?.csrfToken ?? "",
     ...interests,
     labels: catalog.labels,
-    automaticFollows: subscriptions.sources.filter(source => source.enabled && source.filterMode === "label"),
   };
 }
 
@@ -132,60 +146,107 @@ function matchesFuzzy(label: Label, term: string): boolean {
   return false;
 }
 
-/** Unified tag row component arranged one per row with category badge, user count, and article count. */
+/** Unified tag card arranged one per row with Scheme C hierarchy and bottom-right follow button. */
 function TagRow({
   label,
   isFollowed,
+  locale,
   onToggle,
 }: {
   label: Label;
   isFollowed: boolean;
+  locale: string;
   onToggle: (id: string) => void;
 }) {
   const isEntity = label.kind === "entity";
+  const lastHitDate = formatShortBeijingDate(label.lastEvidenceAt);
 
   return (
     <div
-      className={`relative rounded-control border p-4 sm:p-5 transition-all ${
-        isFollowed
-          ? "border-accent/50 bg-accent-soft/20 shadow-xs"
-          : "border-line bg-surface hover:border-line-strong"
+      className={`card p-3.5 transition-colors sm:px-[18px] sm:py-[15px] ${
+        isFollowed ? "border-accent/45" : "hover:border-line-strong"
       }`}
     >
-      {/* Header: Name, Category Badge, Status, and Action Button */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+      {/* Category & Status Eyebrow */}
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-ink-3">
+        <span className="inline-flex items-center gap-1 font-medium text-ink-2">
           <span
-            className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold shrink-0 ${
-              isEntity
-                ? "bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300"
-                : "bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300"
-            }`}
-          >
-            {isEntity ? "公司与产品" : "技术主题"}
+            aria-hidden="true"
+            className={`size-1.5 rounded-full ${isEntity ? "bg-sky-600 dark:bg-sky-400" : "bg-accent"}`}
+          />
+          <span>
+            {isEntity
+              ? (locale === "en" ? "Company & Product" : "公司与产品")
+              : (locale === "en" ? "Tech Topic" : "技术主题")}
           </span>
-          <strong className="text-[15.5px] font-semibold text-ink leading-snug">
-            {label.name}
-          </strong>
-          {label.status === "dormant" && (
-            <span className="rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 px-2 py-0.5 text-[10px] font-semibold">
-              已休眠
+        </span>
+        {label.status === "dormant" && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1 font-semibold text-amber-ink dark:text-amber-300">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
+              <span>{locale === "en" ? "Dormant" : "已休眠"}</span>
             </span>
+          </>
+        )}
+      </div>
+
+      {/* Tag Name */}
+      <strong className="mt-1 block break-words text-[14.5px] font-bold leading-snug text-ink">
+        {label.name}
+      </strong>
+
+      {/* Definition Description */}
+      {label.definition && (
+        <p className="mt-1.5 text-[12.5px] leading-relaxed text-ink-3">
+          {label.definition}
+        </p>
+      )}
+
+      {/* Aliases */}
+      {label.aliases && label.aliases.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <span className="rounded-mark bg-bg-sunk px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-3">
+            {locale === "en" ? "Aliases" : "别名"}
+          </span>
+          {label.aliases.map((alias) => (
+            <span
+              key={alias}
+              className="rounded-mark border border-line-soft bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-ink-2"
+            >
+              # {alias}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Metrics Footer Left & Follow/Unfollow Action Button Right */}
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-line-soft pt-2.5 text-[11px] text-ink-4">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+          <span className="whitespace-nowrap">
+            <strong className="font-semibold text-ink-2">{label.userCount ?? 0}</strong> 位用户关注
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="whitespace-nowrap">
+            <strong className="font-semibold text-ink-2">{label.count ?? 0}</strong> 篇关联文章
+          </span>
+          {lastHitDate && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="whitespace-nowrap">最近命中 {lastHitDate}</span>
+            </>
           )}
         </div>
 
-        {/* Follow / Unfollow Action Button */}
-        <div className="shrink-0 flex items-center">
+        <div className="ml-auto flex shrink-0 items-center">
           <button
             type="button"
             onClick={() => onToggle(label.id)}
-            className={`rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-all ${
-              isFollowed
-                ? "bg-accent text-accent-contrast shadow-xs hover:bg-rose-600 hover:text-white"
-                : "border border-line bg-surface text-ink-2 hover:border-accent hover:text-accent"
-            }`}
+            className={followToggleButtonClass(isFollowed)}
           >
-            {isFollowed ? "✓ 已关注" : "＋ 关注"}
+            {isFollowed
+              ? (locale === "en" ? "Unfollow" : "取消关注")
+              : (locale === "en" ? "+ Follow" : "+ 关注")}
           </button>
           <input
             type="checkbox"
@@ -195,46 +256,6 @@ function TagRow({
             aria-label={`关注 ${label.name}`}
           />
         </div>
-      </div>
-
-      {/* Definition Description */}
-      {label.definition && (
-        <p className="mt-2.5 text-[12.5px] leading-relaxed text-ink-3">
-          {label.definition}
-        </p>
-      )}
-
-      {/* Aliases */}
-      {label.aliases && label.aliases.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-4">
-          <span className="text-[10.5px]">别名:</span>
-          {label.aliases.map((alias) => (
-            <span
-              key={alias}
-              className="rounded bg-surface-2 px-1.5 py-0.2 text-[10.5px] text-ink-3"
-            >
-              {alias}
-            </span>
-          ))}
-        </div>
-      )}
-
-      {/* Metrics Footer: Following Users & Related Articles */}
-      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5 text-[11.5px] text-ink-4">
-        <div className="flex items-center gap-2">
-          <span>
-            <strong className="font-semibold text-ink-2">{label.userCount ?? 0}</strong> 位用户关注
-          </span>
-          <span className="text-line-strong">·</span>
-          <span>
-            <strong className="font-semibold text-ink-2">{label.count ?? 0}</strong> 篇关联文章
-          </span>
-        </div>
-        {label.lastEvidenceAt && (
-          <span className="text-[10.5px] text-ink-4">
-            最近命中: {new Date(label.lastEvidenceAt).toLocaleDateString()}
-          </span>
-        )}
       </div>
     </div>
   );
@@ -377,23 +398,8 @@ export default function InterestSettings() {
         </div>
       </div>
 
-      {initial.automaticFollows.length > 0 && (
-        <section className="card mt-5 p-4" aria-label="信源自动关注">
-          <h2 className="text-[14px] font-semibold text-ink">信源自动关注</h2>
-          <p className="mt-1 text-[12px] text-ink-4">自动标签按信源分别生效，随近期文章更新。</p>
-          <ul className="mt-2 divide-y divide-line">
-            {initial.automaticFollows.map(source => (
-              <li key={source.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-[12px]">
-                <span className="font-medium text-ink">{source.name}</span>
-                <span className="text-ink-3">{source.tags.length > 0 ? source.tags.join(" · ") : "待识别，文章可先进入个人筛选"}</span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
       {/* Horizontal Tabs: Reserved only [全部标签] and [我关注的标签] */}
-      <div className="mt-6 flex border-b border-line gap-2 overflow-x-auto scrollbar-none">
+      <div className="mt-5 flex border-b border-line gap-2 overflow-x-auto scrollbar-none">
         <button
           type="button"
           onClick={() => {
@@ -583,6 +589,7 @@ export default function InterestSettings() {
                   key={label.id}
                   label={label}
                   isFollowed={selected.has(label.id)}
+                  locale={locale}
                   onToggle={toggle}
                 />
               ))}

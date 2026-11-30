@@ -1,7 +1,9 @@
 import { BackLink } from "../components/ui/BackLink";
+import { followToggleButtonClass } from "../components/ui/Controls";
 import { SourceAvatar } from "../components/ui/SourceAvatar";
 import { useState, useEffect, type FormEvent } from "react";
 import { Link, useLoaderData } from "react-router";
+import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import type { Route } from "./+types/sources";
 import type { Screen } from "../components/shell/screens";
 import { IconChevronRight, IconRss, IconSearch, IconTag, IconGlobe, IconFilter } from "../components/icons";
@@ -14,6 +16,43 @@ export const handle: Screen = { tab: "me", name: getDict("zh").nav.sources };
 
 const sourceFieldClass =
   "h-11 w-full rounded-control border border-line-strong bg-surface px-3.5 text-[14px] text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent";
+
+const sourcePreviewBtnClass =
+  "inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-full border border-line px-2.5 text-[11.5px] font-medium text-ink-3 transition-colors hover:border-accent hover:bg-accent-softer hover:text-accent";
+
+/** Return the localized display label for a source ingestion kind. */
+function sourceKindText(kind: string | undefined, locale: string): string {
+  if (kind === "web_list") {
+    return locale === "en" ? "Web List" : "网页列表";
+  }
+
+  if (kind === "external") {
+    return locale === "en" ? "Direct Ingest" : "手动投递";
+  }
+
+  return "RSS / Atom";
+}
+
+/** Format an ISO timestamp as concise Beijing MM/DD HH:mm (omitting duplicate calendar dates). */
+function formatCompactSourceTime(iso: string | null | undefined, sameDayAs?: string | null): string {
+  if (!iso) {
+    return "";
+  }
+
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) {
+    return "";
+  }
+
+  // Use deterministic UTC+8 calendar helpers so SSR and browser render identical strings.
+  const date = beijingDate(ts);
+  const time = beijingTime(ts);
+  if (sameDayAs && !Number.isNaN(Date.parse(sameDayAs)) && beijingDate(sameDayAs) === date) {
+    return time;
+  }
+
+  return `${date.slice(5).replace("-", "/")} ${time}`;
+}
 
 type Subscription = {
   id: number;
@@ -1407,76 +1446,93 @@ export default function SourcesRoute() {
             <div className="mt-4 space-y-3">
               {allSources.map(item => {
                 const subscription = sourceById.get(item.sourceId);
-                const isWebList = item.kind === "web_list";
                 const isIngest = item.kind === "external";
                 const publicResult = publicIDs.has(item.sourceId);
                 return (
                   <article
                     key={item.sourceId}
-                    className="card flex items-start gap-3 p-4 transition-colors hover:border-accent/40 sm:p-5"
+                    className="card p-3.5 transition-colors hover:border-accent/40 sm:px-[18px] sm:py-[15px]"
                   >
-                    <SourceAvatar name={item.name} iconUrl={item.iconUrl} size={34} />
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
-                        <h3 className="min-w-0 flex-1 truncate text-[14px] font-bold leading-snug text-ink" title={item.name}>
+                    <div className="flex items-start gap-2.5">
+                      <SourceAvatar name={item.name} iconUrl={item.iconUrl} size={32} />
+                      <div className="min-w-0 flex-1">
+                        <h3 className="break-words text-[14px] font-bold leading-snug text-ink" title={item.name}>
                           {item.name}
                         </h3>
-                        <div className="ml-auto flex shrink-0 items-center gap-2.5">
-                          <span className={`inline-flex h-7 shrink-0 items-center rounded-full px-2.5 text-[10.5px] font-semibold ${isWebList ? "bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300" : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"}`}>
-                            {isIngest ? "Webhook" : isWebList ? (locale === "en" ? "Web List" : "网页列表") : "RSS / Atom"}
+
+                        {item.url && (
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="mt-0.5 block max-w-full truncate text-[11px] text-ink-4 hover:text-accent"
+                            title={item.url}
+                          >
+                            {item.url} ↗
+                          </a>
+                        )}
+
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-ink-3">
+                          <span className="font-medium text-ink-2">
+                            {isIngest ? "Webhook" : sourceKindText(item.kind, locale)}
                           </span>
-                          {subscription ? (
-                            <button
-                              type="button"
-                              disabled={busy || fetching === subscription.id || editBusy}
-                              onClick={() => void remove(subscription)}
-                              className="inline-flex h-7 shrink-0 items-center justify-center rounded-full border border-line px-3 text-[12px] font-medium text-ink-3 transition-colors hover:border-red-500/40 hover:text-red-600 disabled:opacity-50"
-                            >
-                              {locale === "en" ? "Unfollow" : "取消关注"}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => beginQuickSubscribe(item)}
-                              className="inline-flex h-7 shrink-0 items-center justify-center rounded-full bg-accent px-3.5 text-[12px] font-semibold text-accent-contrast transition-colors hover:bg-accent-ink"
-                            >
-                              {locale === "en" ? "+ Follow" : "+ 关注"}
-                            </button>
-                          )}
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 font-medium text-ink-2">
+                            <span
+                              aria-hidden="true"
+                              className={`size-1.5 rounded-full ${
+                                item.health === "ok" ? "bg-ok" : "bg-ink-4"
+                              }`}
+                            />
+                            <span>
+                              {item.health === "ok"
+                                ? (locale === "en" ? "Active" : "活跃运行")
+                                : (locale === "en" ? "Probing" : "探测中")}
+                            </span>
+                          </span>
                         </div>
                       </div>
+                    </div>
 
-                      {item.url && (
-                        <a
-                          href={item.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mt-1 block max-w-full truncate text-[11px] text-ink-4 hover:text-accent"
-                          title={item.url}
-                        >
-                          {item.url} ↗
-                        </a>
-                      )}
-
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 ${item.health === "ok" ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300" : "bg-bg-sunk text-ink-4"}`}>
-                            <span className={`size-1.5 rounded-full ${item.health === "ok" ? "bg-emerald-500" : "bg-ink-4"}`} />
-                            {item.health === "ok" ? (locale === "en" ? "Active" : "活跃运行") : (locale === "en" ? "Probing" : "探测中")}
+                    {/* 底栏统计信息与右下角「历史预览 / 关注」按钮区 */}
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-line-soft pt-2.5 text-[11px] text-ink-4">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        {publicResult && (
+                          <span className="whitespace-nowrap">
+                            {locale === "en"
+                              ? `${item.subscriberCount} followers · ${item.articleCount} articles`
+                              : `${item.subscriberCount} 人关注 · 收录 ${item.articleCount} 篇`}
                           </span>
-                          {publicResult && (
-                            <span>· {item.subscriberCount} 人关注 · 收录 {item.articleCount} 篇</span>
-                          )}
-                        </div>
+                        )}
+                      </div>
 
+                      <div className="ml-auto flex shrink-0 items-center gap-2">
                         {!isIngest && (
                           <button
                             type="button"
                             onClick={() => openPreview(item.sourceId)}
-                            className="ml-auto inline-flex items-center gap-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-accent"
+                            className={sourcePreviewBtnClass}
                           >
                             <span>{locale === "en" ? "History Preview" : "历史预览"}</span>
-                            <span aria-hidden>↗</span>
+                            <span aria-hidden="true">↗</span>
+                          </button>
+                        )}
+                        {subscription ? (
+                          <button
+                            type="button"
+                            disabled={busy || fetching === subscription.id || editBusy}
+                            onClick={() => void remove(subscription)}
+                            className={followToggleButtonClass(true)}
+                          >
+                            {locale === "en" ? "Unfollow" : "取消关注"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => beginQuickSubscribe(item)}
+                            className={followToggleButtonClass(false)}
+                          >
+                            {locale === "en" ? "+ Follow" : "+ 关注"}
                           </button>
                         )}
                       </div>
@@ -1524,16 +1580,19 @@ export default function SourcesRoute() {
               const isWebList = source.kind === "web_list";
               const isIngest = source.kind === "external";
               const isExpanded = expandedSourceId === source.id;
+              const lastCheckText = formatCompactSourceTime(source.lastCheckedAt);
+              const nextFetchText = formatCompactSourceTime(source.nextFetchAt, source.lastCheckedAt);
 
               return (
-                <article className="card relative p-4 sm:p-5 transition-all" key={source.id}>
-                  <button type="button" disabled={busy || fetching === source.id || editBusy} onClick={() => void remove(source)}
-                    className="absolute right-4 top-4 rounded-full border border-line px-3 py-1 text-[12px] text-ink-3 hover:text-red-600 disabled:opacity-50 sm:right-5 sm:top-5">
-                    {locale === "en" ? "Unfollow" : "取消关注"}
-                  </button>
+                <article
+                  className={`card p-3.5 transition-colors sm:px-[18px] sm:py-[15px] ${
+                    isExpanded ? "border-accent/45" : ""
+                  }`}
+                  key={source.id}
+                >
                   {/* 信源列表卡片头部概要（点击展开/收起详情） */}
                   <div
-                    className="group w-full cursor-pointer select-none pr-24"
+                    className="group flex cursor-pointer select-none items-start gap-2.5"
                     onClick={() => toggleExpand(source.id)}
                     role="button"
                     tabIndex={0}
@@ -1545,84 +1604,108 @@ export default function SourcesRoute() {
                     }}
                     aria-expanded={isExpanded}
                   >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <IconChevronRight
-                        size={15}
-                        className={`shrink-0 transition-transform duration-200 ${
-                          isExpanded ? "rotate-90 text-accent" : "text-ink-4 group-hover:text-accent"
-                        }`}
-                      />
-                      <SourceAvatar name={source.name} iconUrl={source.iconUrl} size={30} />
-                      <h3 className="text-[14px] font-semibold text-ink group-hover:text-accent transition-colors">
-                        {source.name}
-                      </h3>
-                      {isWebList ? (
-                        <span className="rounded-full bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300 px-2 py-0.5 text-[10px] font-semibold">
-                          {locale === "en" ? "Web List" : "网页列表"}
+                    <SourceAvatar name={source.name} iconUrl={source.iconUrl} size={32} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="min-w-0 flex-1 break-words text-[14px] font-bold leading-snug text-ink transition-colors group-hover:text-accent">
+                          {source.name}
+                        </h3>
+                        <span
+                          aria-hidden="true"
+                          className={`inline-flex size-6 shrink-0 items-center justify-center rounded-full transition-all duration-200 group-hover:bg-bg-sunk ${
+                            isExpanded ? "rotate-90 text-accent" : "text-ink-3 group-hover:text-accent"
+                          }`}
+                        >
+                          <IconChevronRight size={15} />
                         </span>
-                      ) : isIngest ? (
-                        <span className="rounded-full bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300 px-2 py-0.5 text-[10px] font-semibold">
-                          {locale === "en" ? "Direct Ingest" : "手动投递"}
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-ink-3">
+                        <span className="font-medium text-ink-2">
+                          {sourceKindText(source.kind, locale)}
                         </span>
-                      ) : (
-                        <span className="rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 px-2 py-0.5 text-[10px] font-semibold">
-                          RSS / Atom
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`inline-flex items-center gap-1 font-semibold ${
+                            source.filterMode === "all" ? "text-accent" : "text-ink-2"
+                          }`}
+                          title={
+                            source.filterMode === "all"
+                              ? (locale === "en" ? "Full Tracking: all incoming articles enter model evaluation." : "全量跟踪：所有新文章均进入精选打分")
+                              : (locale === "en" ? "Tag Filter: only articles matching tags/interests enter model evaluation." : "标签过滤：仅匹配关注项或标签的文章进入打分")
+                          }
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`size-1.5 rounded-full ${
+                              source.filterMode === "all" ? "bg-accent" : "bg-ink-4"
+                            }`}
+                          />
+                          <span>
+                            {source.filterMode === "all"
+                              ? (locale === "en" ? "Full Tracking" : "全量跟踪")
+                              : (locale === "en" ? "Tag Filter" : "标签过滤")}
+                          </span>
                         </span>
-                      )}
-                      {!source.enabled && (
-                        <span className="rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 px-2 py-0.5 text-[10px] font-semibold">
-                          {locale === "en" ? "Paused" : "已暂停"}
-                        </span>
-                      )}
-                      <span
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition-all shadow-xs ${
-                          source.filterMode === "all"
-                            ? "bg-accent/15 text-accent dark:bg-accent/25 dark:text-accent-contrast border border-accent/30"
-                            : "bg-surface-2 text-ink-3 dark:bg-surface-2 dark:text-ink-3 border border-line/70"
-                        }`}
-                        title={
-                          source.filterMode === "all"
-                            ? (locale === "en" ? "Full Tracking: all incoming articles enter model evaluation." : "全量跟踪：所有新文章均进入精选打分")
-                            : (locale === "en" ? "Tag Filter: only articles matching tags/interests enter model evaluation." : "标签过滤：仅匹配关注项或标签的文章进入打分")
-                        }
-                      >
-                        {source.filterMode === "all" ? (
+                        {!source.enabled && (
                           <>
-                            <IconGlobe className="h-2.5 w-2.5" />
-                            <span>{locale === "en" ? "Full Tracking" : "全量跟踪"}</span>
-                          </>
-                        ) : (
-                          <>
-                            <IconTag className="h-2.5 w-2.5 text-accent" />
-                            <span>{locale === "en" ? "Tag Filter" : "标签过滤"}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 font-semibold text-amber-ink dark:text-amber-300">
+                              <span aria-hidden="true" className="size-1.5 rounded-full bg-amber" />
+                              <span>{locale === "en" ? "Paused" : "已暂停"}</span>
+                            </span>
                           </>
                         )}
-                      </span>
-                    </div>
-
-                    {source.tags && source.tags.length > 0 && (
-                      <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-[23px]">
-                        <span className="text-[10.5px] text-ink-4 flex items-center gap-1 mr-0.5">
-                          <span>{source.enabled && source.filterMode !== "all"
-                            ? (locale === "en" ? "Automatically followed:" : "自动关注：")
-                            : (locale === "en" ? "Source tags:" : "信源标签：")}</span>
-                        </span>
-                        {source.tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="inline-flex items-center rounded-md bg-surface-2 px-2 py-0.5 text-[10.5px] font-medium text-ink-2 border border-line/60"
-                          >
-                            {tag}
-                          </span>
-                        ))}
                       </div>
-                    )}
 
-                    <p className="mt-1.5 pl-[23px] text-[11px] text-ink-4">
-                      {locale === "en"
-                        ? `Last checked: ${source.lastCheckedAt ? new Date(source.lastCheckedAt).toLocaleString() : "Never"}${source.nextFetchAt ? ` · Next fetch: ${new Date(source.nextFetchAt).toLocaleString()}` : ""}`
-                        : `最近检查：${source.lastCheckedAt ? new Date(source.lastCheckedAt).toLocaleString() : "尚未成功检查"}${source.nextFetchAt ? ` · 下次自动抓取 ${new Date(source.nextFetchAt).toLocaleString()}` : ""}`}
-                    </p>
+                      {source.tags && source.tags.length > 0 && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-mark bg-bg-sunk px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-3">
+                            {source.enabled && source.filterMode !== "all"
+                              ? (locale === "en" ? "Auto-followed" : "自动关注")
+                              : (locale === "en" ? "Source tags" : "信源标签")}
+                          </span>
+                          {source.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className="rounded-mark border border-line-soft bg-surface-2 px-1.5 py-0.5 text-[11px] font-medium text-ink-2"
+                            >
+                              # {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 底栏时间戳与右下角操作按钮，避免挤压上方信源标题 */}
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-line-soft pt-2.5 text-[11px] text-ink-4">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      {lastCheckText ? (
+                        <span className="whitespace-nowrap">
+                          {locale === "en" ? `Checked ${lastCheckText}` : `检查 ${lastCheckText}`}
+                        </span>
+                      ) : (
+                        <span className="whitespace-nowrap">
+                          {locale === "en" ? "Not checked yet" : "尚未成功检查"}
+                        </span>
+                      )}
+                      {nextFetchText && (
+                        <span className="whitespace-nowrap">
+                          {locale === "en" ? `· Next ${nextFetchText}` : `· 下次 ${nextFetchText}`}
+                        </span>
+                      )}
+                    </div>
+                    <div className="ml-auto flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busy || fetching === source.id || editBusy}
+                        onClick={() => void remove(source)}
+                        className={followToggleButtonClass(true)}
+                      >
+                        {locale === "en" ? "Unfollow" : "取消关注"}
+                      </button>
+                    </div>
                   </div>
 
                   {/* 展开的信源详细信息面板 / 卡片内就地编辑表单 */}

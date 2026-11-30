@@ -15,6 +15,15 @@ export function buttonClass(variant: Variant = "secondary", size: Size = "md"): 
   return `inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] ${SIZES[size]} ${VARIANTS[variant]}`;
 }
 
+/** Compact pill button classes shared by "+ Follow" and "Unfollow" card actions. */
+export function followToggleButtonClass(followed: boolean): string {
+  if (followed) {
+    return "inline-flex h-7 shrink-0 items-center justify-center rounded-full border border-line-strong bg-surface-2 px-3 text-[11.5px] font-medium text-ink-2 transition-colors hover:border-red-500/40 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400 disabled:opacity-50";
+  }
+
+  return "inline-flex h-7 shrink-0 items-center justify-center rounded-full bg-accent px-3.5 text-[11.5px] font-semibold text-accent-contrast shadow-xs transition-colors hover:bg-accent-ink disabled:opacity-50";
+}
+
 /** Native select as a pill, like the site's other controls. */
 export function Select({ className = "", children, ...rest }: SelectHTMLAttributes<HTMLSelectElement>) {
   return (

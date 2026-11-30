@@ -286,8 +286,8 @@ test("the verified workspace renders stable label choices with scoped recommenda
   assert.equal($("fieldset input[type=checkbox]").length, 1);
   assert.match($("fieldset").text(), /技术主题.*Agent 智能体.*2 篇/s);
   assert.match($("fieldset").text(), /1 位用户关注/);
-  assert.match($('[aria-label="信源自动关注"]').text(), /Local source.*Agent 智能体/s);
-  assert.doesNotMatch($('[aria-label="信源自动关注"]').text(), /Hidden label/);
+  assert.equal($('[aria-label="信源自动关注"]').length, 0);
+  assert.match($("fieldset button").text(), /\+ 关注/);
   assert.ok(goUserPaths.some(row => row.path === "/api/me/labels" && row.cookie === alice.cookie));
 });
 test("report archive SSR forwards the user's own Cookie to Go and remains private",async()=>{
