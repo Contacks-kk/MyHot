@@ -65,11 +65,13 @@ func (a *Aggregator) Seed(symbol, tf string, candles []Candle) {
 		a.dayOpens[symbol] = last.Open
 		if len(candles) >= 2 {
 			prevClose := candles[len(candles)-2].Close
+			// build stock chunk data snapshot.
 			a.quotes[symbol] = buildQuote(symbol, last.Close, last.Open, prevClose, last.High, last.Low, last.Volume, time.Unix(last.Time, 0).UTC(), a.mode)
 		}
 	}
 
 	if _, exists := a.quotes[symbol]; !exists {
+		// build stock chunk data snapshot.
 		a.quotes[symbol] = buildQuote(symbol, last.Close, last.Open, last.Open, last.High, last.Low, last.Volume, time.Unix(last.Time, 0).UTC(), a.mode)
 	}
 }
@@ -267,7 +269,11 @@ func (c *Collector) Run(ctx context.Context) {
 
 	// Retry leader acquisition so standby workers take over smoothly if the active collector stops.
 	for ctx.Err() == nil {
+
+		// attempt to acquire lock
 		acquired, err := c.redis.AcquireCollectorLock(ctx, c.ownerID, 15*time.Second)
+
+		// an error occurred when acquiring the lock,retreat 5 sec.
 		if err != nil {
 			c.logger.Warn("market collector lock error", "error", err.Error())
 			select {
@@ -278,6 +284,7 @@ func (c *Collector) Run(ctx context.Context) {
 			}
 		}
 
+		// failed to acquired lock,retreat 5 sec.
 		if !acquired {
 			select {
 			case <-ctx.Done():
@@ -287,8 +294,9 @@ func (c *Collector) Run(ctx context.Context) {
 			}
 		}
 
-		// get stock candlestick chart data
+		// acquired lock success,execute collection.
 		c.runAsLeader(ctx)
+		// release lock when initiative exit.
 		c.redis.ReleaseCollectorLock(context.Background(), c.ownerID)
 	}
 }
@@ -326,8 +334,12 @@ func (c *Collector) runAsLeader(ctx context.Context) {
 	if c.provider.Name() == "twelvedata" {
 		batches := make(chan twelveHistoryBatch)
 		history = batches
+
+		// poll Twelve Data history
 		go c.pollTwelveHistory(leaderCtx, symbols, batches)
 	} else {
+
+		// fetch history by HTTP request
 		c.seedInitialCandles(leaderCtx, symbols)
 	}
 
@@ -346,7 +358,8 @@ func (c *Collector) runAsLeader(ctx context.Context) {
 			}
 
 			if err != nil {
-				c.logger.Warn("market upstream stream disconnected", "provider", c.provider.Name(), "error", err.Error())
+				c.logger.Warn("market upstream stream disconnected", "provider", c.provider.Name(),
+					"elapsed_ms", time.Since(started).Milliseconds(), "error", err.Error())
 			}
 			if errors.Is(err, errTwelveSubscriptionsDenied) {
 				return
@@ -397,12 +410,14 @@ func (c *Collector) runAsLeader(ctx context.Context) {
 }
 
 func (c *Collector) seedInitialCandles(ctx context.Context, symbols []string) {
+	// traversal symbols like [QQQ,SPY,XAU/USD]
 	for _, symbol := range symbols {
 		for _, tf := range supportedTimeframes {
 			if ctx.Err() != nil {
 				return
 			}
 
+			// fetch history by HTTP request
 			history, err := c.provider.FetchHistory(ctx, symbol, tf, DefaultCandleLimit)
 			if err != nil {
 				c.logger.Warn("market history fetch failed", "symbol", symbol, "tf", tf, "error", err.Error())
@@ -415,10 +430,12 @@ func (c *Collector) seedInitialCandles(ctx context.Context, symbols []string) {
 
 			c.aggregator.Seed(symbol, tf, history)
 
+			// update or insert stock chunk data into database.
 			if err := c.repo.UpsertCandles(ctx, symbol, tf, history); err != nil {
 				c.logger.Warn("market history pg upsert failed", "symbol", symbol, "tf", tf, "error", err.Error())
 			}
 
+			// add stock chunk data into Redis
 			if err := c.redis.SaveWindowCandles(ctx, symbol, tf, history); err != nil {
 				c.logger.Warn("market history redis cache failed", "symbol", symbol, "tf", tf, "error", err.Error())
 			}

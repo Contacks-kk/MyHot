@@ -27,6 +27,7 @@ type Subscription = {
   itemSelector?: string;
   titleSelector?: string;
   enabled: boolean;
+  coldStartPending?: boolean;
   intervalMinutes: number;
   reuseWindowMinutes: number;
   effectiveIntervalMinutes: number;
@@ -107,16 +108,18 @@ function exploreURL(query: string, offset: number) {
 
 /** Load the current user's sources and initial public explore pool. */
 export async function loader({ request }: Route.LoaderArgs) {
-  const [user, result, explore] = await Promise.all([
+  const [user, result, explore, model] = await Promise.all([
     userApiMe(request),
     userApiGet<{ sources: Subscription[] }>(request, "/api/me/sources"),
     userApiGet<{ sources: ExploreItem[] }>(request, exploreURL("", 0)),
+    userApiGet<{ configured: boolean }>(request, "/api/me/model").catch(() => null),
   ]);
 
   return {
     csrfToken: user?.csrfToken ?? "",
     sources: result.sources ?? [],
     initialExplore: explore.sources ?? [],
+    modelConfigured: model?.configured ?? null,
   };
 }
 
@@ -207,6 +210,17 @@ export default function SourcesRoute() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+
+  /** Describe the follow result using the state saved by the backend. */
+  function subscriptionMessage(source: Subscription) {
+    if (source.coldStartPending && initial.modelConfigured === false) {
+      return locale === "en" ? `Subscribed to “${source.name}”. Configure a model to receive personal highlights.` : `已关注「${source.name}」。配置模型后即可接收个人热点。`;
+    }
+    if (source.coldStartPending) {
+      return locale === "en" ? `Subscribed to “${source.name}”. Preparing your first personal highlights.` : `已关注「${source.name}」，正在准备首批个人热点。`;
+    }
+    return locale === "en" ? `Subscribed to “${source.name}”.` : `已关注「${source.name}」。`;
+  }
 
   // 信源卡片内就地编辑状态（避免划到页面顶部）
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -390,7 +404,7 @@ export default function SourcesRoute() {
         });
       }
 
-      setMessage(locale === "en" ? `Subscribed to "${body.name}".` : `已成功关注“${body.name}”，系统已接入历史数据并加入调度！`);
+      setMessage(subscriptionMessage(body));
       setQuickTarget(null);
     } catch (err) {
       setQuickError(err instanceof Error ? err.message : "关注失败");
@@ -567,7 +581,7 @@ export default function SourcesRoute() {
       setSources(rows => [body, ...rows.filter(row => row.id !== body.id)]);
       setSourceKind(null);
       setView("following");
-      setMessage(locale === "en" ? "Subscribed." : "已关注。");
+      setMessage(subscriptionMessage(body));
       setForm(emptyForm);
       setDiscoverResult(null);
       setDiscoverNotice("");

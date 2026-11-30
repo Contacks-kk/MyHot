@@ -10,7 +10,7 @@ import (
 	"aihot/backend-go/internal/collector"
 )
 
-func TestManualSourceFetchAddsOnlyTheExplicitForceArgument(t *testing.T) {
+func TestSourceFetchWritesExplicitTriggerAndReadsLegacyArgs(t *testing.T) {
 	if got := (SourceArgs{}).Kind(); got != "myhot_collect_source" {
 		t.Fatalf("source job kind changed: %q", got)
 	}
@@ -18,13 +18,17 @@ func TestManualSourceFetchAddsOnlyTheExplicitForceArgument(t *testing.T) {
 		args SourceArgs
 		want string
 	}{
-		{args: SourceArgs{SourceID: "rss-demo"}, want: `{"sourceId":"rss-demo"}`},
+		{args: SourceArgs{SourceID: "rss-demo"}, want: `{"sourceId":"rss-demo","force":false}`},
 		{args: SourceArgs{SourceID: "rss-demo", Force: true}, want: `{"sourceId":"rss-demo","force":true}`},
 	} {
 		encoded, err := json.Marshal(test.args)
 		if err != nil || string(encoded) != test.want {
 			t.Fatalf("source args = %s, err=%v; want %s", encoded, err, test.want)
 		}
+	}
+	var legacy SourceArgs
+	if err := json.Unmarshal([]byte(`{"sourceId":"rss-demo"}`), &legacy); err != nil || legacy.SourceID != "rss-demo" || legacy.Force {
+		t.Fatalf("legacy scheduled job = %#v: %v", legacy, err)
 	}
 }
 

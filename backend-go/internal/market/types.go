@@ -64,12 +64,20 @@ type NewsMarker struct {
 
 // MarketsCatalogResponse holds asset definitions, timeframes, quotes, and runtime status.
 type MarketsCatalogResponse struct {
-	Enabled    bool                     `json:"enabled"`
-	Provider   string                   `json:"provider"`
-	Mode       string                   `json:"mode"`
-	Timeframes []string                 `json:"timeframes"`
-	Symbols    []SymbolMeta             `json:"symbols"`
-	Quotes     map[string]QuoteSnapshot `json:"quotes"`
+	Enabled        bool                     `json:"enabled"`
+	Provider       string                   `json:"provider"`
+	Mode           string                   `json:"mode"`
+	Timeframes     []string                 `json:"timeframes"`
+	Symbols        []SymbolMeta             `json:"symbols"`
+	Quotes         map[string]QuoteSnapshot `json:"quotes"`
+	MarketSessions map[string]MarketSession `json:"marketSessions,omitempty"`
+}
+
+// MarketSession describes the exchange's regular session and its next scheduled opening.
+type MarketSession struct {
+	Closed     bool   `json:"closed"`
+	TimeZone   string `json:"timeZone"`
+	NextOpenAt int64  `json:"nextOpenAt,omitempty"`
 }
 
 // CandlesResponse holds the merged historical and live candle window alongside news markers.

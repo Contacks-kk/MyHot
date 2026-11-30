@@ -58,15 +58,16 @@ func (s *Service) SetRedis(redis *RedisStore) {
 	s.redis = redis
 }
 
-/** Catalog returns supported symbols, timeframes, runtime flags, and latest quotes. */
+/** Catalog returns supported symbols, trading sessions, timeframes, runtime flags, and latest quotes. */
 func (s *Service) Catalog(ctx context.Context) (MarketsCatalogResponse, error) {
 	return MarketsCatalogResponse{
-		Enabled:    s.enabled,
-		Provider:   s.providerName,
-		Mode:       s.providerMode,
-		Timeframes: SupportedTimeframes(),
-		Symbols:    Catalog(),
-		Quotes:     s.quotes(ctx),
+		Enabled:        s.enabled,
+		Provider:       s.providerName,
+		Mode:           s.providerMode,
+		Timeframes:     SupportedTimeframes(),
+		Symbols:        Catalog(),
+		Quotes:         s.quotes(ctx),
+		MarketSessions: equitySessions(time.Now()),
 	}, nil
 }
 

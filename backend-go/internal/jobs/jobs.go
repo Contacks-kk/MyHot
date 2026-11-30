@@ -831,9 +831,10 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config
 			river.AddWorker(workers, &SourceNamingWorker{Service: naming})
 		}
 		sourceWorker = &SourceWorker{
-			Service: collectorService,
-			Naming:  sourceScanWorker.Naming,
-			Enabled: true,
+			Service:                collectorService,
+			Naming:                 sourceScanWorker.Naming,
+			Enabled:                true,
+			PersonalizationEnabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled,
 		}
 		river.AddWorker(workers, sourceWorker)
 	}
@@ -889,7 +890,7 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config
 			return SourceScanArgs{}, &river.InsertOpts{Priority: 1, UniqueOpts: river.UniqueOpts{ByPeriod: time.Minute}}
 		}, &river.PeriodicJobOpts{ID: "myhot-source-pool-scan", RunOnStart: true}),
 		river.NewPeriodicJob(river.PeriodicInterval(time.Minute), func() (river.JobArgs, *river.InsertOpts) {
-			return ScanArgs{}, &river.InsertOpts{Priority: 1, UniqueOpts: river.UniqueOpts{ByPeriod: time.Minute}}
+			return ScanArgs{}, personalScanInsertOpts()
 		}, &river.PeriodicJobOpts{ID: "myhot-personalization-scan", RunOnStart: true}),
 		river.NewPeriodicJob(dailySchedule, func() (river.JobArgs, *river.InsertOpts) {
 			return DailyScanArgs{}, dailyScanInsertOpts()

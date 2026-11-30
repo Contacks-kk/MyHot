@@ -201,6 +201,11 @@ func New(cfg config.Config, db *pgxpool.Pool, orm *gorm.DB, entities map[string]
 	server.UserSources.SetInitialEnqueuer(func(ctx context.Context, sourceID string) error {
 		return jobs.InsertInitialSourceFetch(ctx, db, sourceID)
 	})
+	if cfg.PersonalizationEnabled && cfg.ModelCallsEnabled {
+		server.UserSources.SetPersonalScanEnqueuer(func(ctx context.Context) error {
+			return jobs.InsertPersonalScan(ctx, db)
+		})
+	}
 	server.FeedDiscovery = feeddiscovery.NewService()
 	server.AdminSelectBench = adminselectbench.NewService(adminselectbench.NewRepository(orm))
 	server.AdminSettings = adminsettings.NewService(adminsettings.NewRepository(orm, bundledContactDefaults(cfg.SiteContactDir)), adminsettings.Config{FeishuContentPushEnabled: cfg.FeishuContentPushEnabled, DataDir: cfg.DataDir})

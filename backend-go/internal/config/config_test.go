@@ -24,25 +24,23 @@ func TestSiteContactDirKeepsCustomDirectory(t *testing.T) {
 func TestSourceScheduleMinutes(t *testing.T) {
 	t.Setenv("SOURCE_AUTO_MIN_INTERVAL_MINUTES", "15")
 	t.Setenv("SOURCE_MANUAL_REUSE_WINDOW_MINUTES", "10")
-	t.Setenv("SOURCE_AUTO_REUSE_WINDOW_MINUTES", "8")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SourceSchedule.AutoMinInterval != 15 || cfg.SourceSchedule.ManualReuseWindow != 10 || cfg.SourceSchedule.AutoReuseWindow != 8 {
+	if cfg.SourceSchedule.AutoMinInterval != 15 || cfg.SourceSchedule.ManualReuseWindow != 10 {
 		t.Fatalf("source schedule = %#v", cfg.SourceSchedule)
 	}
 	for _, invalid := range []string{"0", "1441", "1.5"} {
-		t.Setenv("SOURCE_AUTO_REUSE_WINDOW_MINUTES", invalid)
-		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SOURCE_AUTO_REUSE_WINDOW_MINUTES") {
+		t.Setenv("SOURCE_MANUAL_REUSE_WINDOW_MINUTES", invalid)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SOURCE_MANUAL_REUSE_WINDOW_MINUTES") {
 			t.Fatalf("invalid source window %q returned %v", invalid, err)
 		}
 	}
 	t.Setenv("SOURCE_AUTO_MIN_INTERVAL_MINUTES", "")
 	t.Setenv("SOURCE_MANUAL_REUSE_WINDOW_MINUTES", "")
-	t.Setenv("SOURCE_AUTO_REUSE_WINDOW_MINUTES", "")
 	cfg, err = Load()
-	if err != nil || cfg.SourceSchedule.AutoMinInterval != 0 || cfg.SourceSchedule.AutoReuseWindow != 0 || cfg.SourceSchedule.ManualReuseWindow != 0 || len(cfg.SourceSchedule.RecommendationFeeds) != 8 {
+	if err != nil || cfg.SourceSchedule.AutoMinInterval != 0 || cfg.SourceSchedule.ManualReuseWindow != 0 || len(cfg.SourceSchedule.RecommendationFeeds) != 8 {
 		t.Fatalf("unset source schedule = %#v, %v", cfg.SourceSchedule, err)
 	}
 }

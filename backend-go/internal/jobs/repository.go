@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"aihot/backend-go/internal/model"
+	"aihot/backend-go/internal/sourceschedule"
 	"aihot/backend-go/internal/tagging"
 
 	"github.com/jackc/pgx/v5"
@@ -220,6 +221,8 @@ func (r *Repository) IncrementalCandidatesTx(ctx context.Context, tx pgx.Tx, art
 		 AND ad.source_id = sub.source_id
 		 AND ad.discovered_at >= sub.activated_at
 		WHERE u.verified_at IS NOT NULL
+		  AND NOT (sub.cold_start_pending AND sub.activated_at>now()-interval '48 hours'
+		    AND EXISTS (SELECT 1 FROM sources src WHERE src.id=sub.source_id AND src.kind IN ('rss','web_list')))
 		  AND ad.discovered_at >= greatest(
 		    u.created_at,
 		    u.verified_at,
@@ -265,7 +268,7 @@ func (r *Repository) MarkArticleScannedTx(ctx context.Context, tx pgx.Tx, articl
 	return err
 }
 
-/** ColdStartSubscriptionsTx locks enabled cold-start subscriptions whose source already completed a fetch. */
+/** ColdStartSubscriptionsTx locks eligible new subscriptions before selecting articles for them. */
 func (r *Repository) ColdStartSubscriptionsTx(ctx context.Context, tx pgx.Tx) ([]coldStartSubscription, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT sub.id,
@@ -284,7 +287,8 @@ func (r *Repository) ColdStartSubscriptionsTx(ctx context.Context, tx pgx.Tx) ([
 		LEFT JOIN user_interests ui ON ui.user_id = u.id
 		WHERE sub.enabled
 		  AND sub.cold_start_pending
-		  AND src.last_ok_at IS NOT NULL
+		  AND sub.activated_at>now()-interval '48 hours'
+		  AND src.kind IN ('rss','web_list')
 		  AND u.verified_at IS NOT NULL
 		ORDER BY sub.id
 		FOR UPDATE OF sub SKIP LOCKED`)
@@ -307,7 +311,7 @@ func (r *Repository) ColdStartSubscriptionsTx(ctx context.Context, tx pgx.Tx) ([
 	return subs, nil
 }
 
-/** ColdStartArticlesTx selects up to limit newest non-backfill articles from the past 48h for a late subscriber. */
+/** ColdStartArticlesTx selects the most recent eligible articles the subscriber has yet to receive. */
 func (r *Repository) ColdStartArticlesTx(ctx context.Context, tx pgx.Tx, sub coldStartSubscription, limit int) ([]scanUserArticle, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT a.id,
@@ -317,13 +321,8 @@ func (r *Repository) ColdStartArticlesTx(ctx context.Context, tx pgx.Tx, sub col
 		       left(coalesce(a.excerpt,''),12000) AS excerpt
 		FROM article_discoveries ad
 		JOIN articles a ON a.id = ad.article_id
-		CROSS JOIN personalization_rollout p
 		WHERE ad.source_id = $1
-		  AND p.id = true
-		  AND a.created_at >= p.activated_at
-		  AND NOT a.backfill
-		  AND ad.discovered_at >= now() - interval '48 hours'
-		  AND (a.published_at IS NULL OR a.published_at >= a.discovered_at - interval '48 hours')
+		  AND `+sourceschedule.ColdStartArticleWindow+`
 		  AND NOT EXISTS (
 		    SELECT 1
 		    FROM user_article_results x
@@ -359,6 +358,13 @@ func (r *Repository) ColdStartArticlesTx(ctx context.Context, tx pgx.Tx, sub col
 		return nil, err
 	}
 	return out, nil
+}
+
+/** ExpireColdStartsTx clears pending subscriptions after their initial processing window closes. */
+func (r *Repository) ExpireColdStartsTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `UPDATE user_source_subscriptions SET cold_start_pending=false, updated_at=now()
+		WHERE cold_start_pending AND activated_at<=now()-interval '48 hours'`)
+	return err
 }
 
 /** ClearColdStartPendingTx clears the one-time cold-start flag after a subscription slice is handled. */
@@ -472,20 +478,6 @@ func (r *Repository) ArticleInput(
 			AND u.verified_at IS NOT NULL
 			AND m.config_version = ?
 			AND coalesce(ui.preference_version, 1) = ?
-			AND NOT a.backfill
-			AND (
-				a.published_at IS NULL
-				OR a.published_at >= a.discovered_at - interval '48 hours'
-			)
-			AND (
-				NOT ?::boolean
-				OR EXISTS (
-					SELECT 1
-					FROM personalization_rollout p
-					WHERE p.id = true
-						AND a.created_at >= p.activated_at
-				)
-			)
 			AND EXISTS (
 				SELECT 1
 				FROM article_discoveries ad
@@ -496,9 +488,11 @@ func (r *Repository) ArticleInput(
 				WHERE ad.article_id = a.id
 					AND (?='' OR ad.source_id=?)
 					AND (
-						(?::boolean AND ad.discovered_at >= now() - interval '48 hours')
+						(?::boolean AND `+sourceschedule.ColdStartArticleWindow+`)
 						OR (
-							NOT ?::boolean AND ad.discovered_at >= greatest(
+							NOT ?::boolean AND NOT a.backfill
+							AND (a.published_at IS NULL OR a.published_at >= a.discovered_at - interval '48 hours')
+							AND ad.discovered_at >= greatest(
 								u.created_at,
 								u.verified_at,
 								m.updated_at,
@@ -508,7 +502,7 @@ func (r *Repository) ArticleInput(
 						)
 					)
 			)
-	`, args.FilterMode, args.ArticleID, args.SourceID, args.UserID, args.ModelVersion, args.PreferenceVersion, args.ColdStart, args.SourceID, args.SourceID, args.ColdStart, args.ColdStart).Scan(&value)
+	`, args.FilterMode, args.ArticleID, args.SourceID, args.UserID, args.ModelVersion, args.PreferenceVersion, args.SourceID, args.SourceID, args.ColdStart, args.ColdStart).Scan(&value)
 
 	if result.Error != nil {
 		return articleInput{}, result.Error

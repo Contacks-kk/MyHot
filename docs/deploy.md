@@ -29,6 +29,8 @@ docker compose --project-directory . --env-file .env -f deploy/compose.yaml up -
 
 Go API 与 Worker 启动时都可确保 River schema 已升级，二者共用 PostgreSQL advisory lock 串行执行 River 自身迁移。应用数据库 schema 仍只由 setup 的 SQL 迁移器负责。管理员操作在处理其他安全阀关闭时仍可提交并记录待处理 River 工作；采集、模型、投递和媒体消费者只在对应开关开启后运行。`COLLECT_ENABLED=false` 时 Go Worker 不注册 RSS 消费者，个人“测试抓取”接口返回采集已关闭且不入队；之前已排入队列的抓取任务保持待处理。
 
+信源调度升级先运行 setup，应用 `0113` 和 `0114` 后一起切换 Go API 与 Worker。已有 River 任务和信源到期时间会保留。手动与定时任务分别按信源去重，抓取记录通过 River 任务 ID 关联状态。手动复用仅使用 `SOURCE_MANUAL_REUSE_WINDOW_MINUTES`，自动周期由订阅间隔和 `SOURCE_AUTO_MIN_INTERVAL_MINUTES` 决定。
+
 用户信源迁移完成后，旧信源不会自动归入任何账号。迁移后可用 `tooling/scripts/retire-unsubscribed-sources.ts` 分批暂停没有有效用户订阅的旧信源；它默认只预览，不加载环境文件，每批最多处理 500 条。明确指定目标数据库后先预览，再加 `--apply` 执行。这个转换只更新信源启用状态和下次抓取时间，保留信源、文章及抓取历史。用户添加相同 RSS 地址时会复用旧信源并按当前订阅恢复抓取。
 
 ~~~bash

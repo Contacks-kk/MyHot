@@ -24,6 +24,8 @@ type twelveHistoryBatch struct {
 /** pollTwelveHistory fills the initial windows and performs a shared incremental refresh. */
 func (c *Collector) pollTwelveHistory(ctx context.Context, symbols []string, out chan<- twelveHistoryBatch) {
 	for _, tf := range supportedTimeframes {
+
+		// charges each attempt to the shared budget
 		if !c.fetchTwelveTimeframe(ctx, symbols, tf, DefaultCandleLimit, out) {
 			return
 		}

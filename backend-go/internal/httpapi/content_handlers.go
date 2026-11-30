@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -144,8 +145,10 @@ func (s *Server) recommendedArticles(w http.ResponseWriter, r *http.Request, u u
 		}
 	}
 
+	started := time.Now()
 	items, hasMore, err := s.Personal.RecommendedArticles(r.Context(), u.ID, page)
 	if err != nil {
+		recordRecommendationFailure(w, r, page, time.Since(started), err)
 		writeError(w, http.StatusInternalServerError, "获取推荐文章失败")
 		return
 	}
@@ -176,6 +179,32 @@ func (s *Server) recommendedArticles(w http.ResponseWriter, r *http.Request, u u
 		"page":    page,
 		"hasMore": hasMore,
 	})
+}
+
+/** recordRecommendationFailure adds safe database diagnostics to the request's existing failure log. */
+func recordRecommendationFailure(w http.ResponseWriter, r *http.Request, page int, elapsed time.Duration, err error) {
+	response, ok := w.(*failureLoggingWriter)
+	if !ok {
+		return
+	}
+
+	response.failureDetails = []any{"page", page, "elapsed_ms", elapsed.Milliseconds()}
+	var readErr *personal.RecommendationReadError
+	if errors.As(err, &readErr) {
+		response.failureDetails = append(response.failureDetails, "stage", readErr.Stage)
+		err = readErr.Unwrap()
+	}
+	response.failureDetails = append(response.failureDetails, "error_type", errorType(err))
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) {
+		response.failureDetails = append(response.failureDetails, "sqlstate", pgErr.SQLState())
+	}
+	if errors.Is(r.Context().Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		response.failureDetails = append(response.failureDetails, "canceled", true)
+	}
+	if errors.Is(r.Context().Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		response.failureDetails = append(response.failureDetails, "deadline_exceeded", true)
+	}
 }
 
 /** personalArticle returns a single result owned by the authenticated user. */

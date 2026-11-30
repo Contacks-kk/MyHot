@@ -18,7 +18,6 @@ import (
 type SourceSchedule struct {
 	AutoMinInterval     int
 	ManualReuseWindow   int
-	AutoReuseWindow     int
 	RecommendationFeeds []string
 }
 
@@ -145,9 +144,7 @@ func Load() (Config, error) {
 	for name, target := range map[string]*int{
 		"SOURCE_AUTO_MIN_INTERVAL_MINUTES":   &sourceSchedule.AutoMinInterval,
 		"SOURCE_MANUAL_REUSE_WINDOW_MINUTES": &sourceSchedule.ManualReuseWindow,
-		"SOURCE_AUTO_REUSE_WINDOW_MINUTES":   &sourceSchedule.AutoReuseWindow,
 	} {
-		// os.getEnv 从环境变量中取 AutoMinInterval / ManualReuseWindow / AutoReuseWindow
 		// TrimSpace 用来去除字符串头尾的空格，raw为环境变量名称对应的value
 		raw := strings.TrimSpace(os.Getenv(name))
 		if raw == "" {

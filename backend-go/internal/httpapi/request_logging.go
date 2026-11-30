@@ -11,13 +11,14 @@ import (
 
 type failureLoggingWriter struct {
 	http.ResponseWriter
-	request    *http.Request
-	logger     *slog.Logger
-	status     int
-	requestID  string
-	stack      []byte
-	writeError string
-	logged     bool
+	request        *http.Request
+	logger         *slog.Logger
+	status         int
+	requestID      string
+	stack          []byte
+	writeError     string
+	logged         bool
+	failureDetails []any
 }
 
 /** logServerFailures records server failures without retaining request secrets. */
@@ -128,6 +129,7 @@ func (w *failureLoggingWriter) logFailure() {
 	if w.writeError != "" {
 		fields = append(fields, "write_error_type", w.writeError)
 	}
+	fields = append(fields, w.failureDetails...)
 	w.logger.Error("http request failed", fields...)
 }
 

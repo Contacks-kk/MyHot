@@ -47,8 +47,9 @@ func (SourceIconsArgs) Kind() string { return "myhot_source_icons" }
 
 type SourceArgs struct {
 	SourceID string `json:"sourceId" river:"unique"`
-	Force    bool   `json:"force,omitempty"`
-	UserID   int64  `json:"userId,omitempty"`
+	// Explicit false gives scheduled jobs a different key from legacy jobs keyed only by source ID.
+	Force  bool  `json:"force" river:"unique"`
+	UserID int64 `json:"userId,omitempty"`
 }
 
 func (SourceArgs) Kind() string { return "myhot_collect_source" }
@@ -69,10 +70,11 @@ type SourceScanWorker struct {
 }
 type SourceWorker struct {
 	river.WorkerDefaults[SourceArgs]
-	Service *collector.Service
-	Naming  *sourcenaming.Service
-	Client  *river.Client[pgx.Tx]
-	Enabled bool
+	Service                *collector.Service
+	Naming                 *sourcenaming.Service
+	Client                 *river.Client[pgx.Tx]
+	Enabled                bool
+	PersonalizationEnabled bool
 }
 type XShardWorker struct {
 	river.WorkerDefaults[XShardArgs]
@@ -132,10 +134,10 @@ func mpAccountPeriodicOptions() *river.PeriodicJobOpts {
 }
 
 func sourceInsertOpts() *river.InsertOpts {
-	// Collection repeats after completion; only active jobs for this source conflict.
+	// Automatic and manual jobs each coalesce while active.
 	return &river.InsertOpts{
 		Queue:       "rss_sources",
-		Priority:    2,
+		Priority:    1,
 		MaxAttempts: 5,
 		UniqueOpts: river.UniqueOpts{
 			ByArgs: true,
@@ -167,6 +169,7 @@ func ManualSourceFetchArgs(sourceID, sourceKind string) (river.JobArgs, *river.I
 	}
 	if sourceKind == "rss" || sourceKind == "web_list" || sourceKind == "json_list" || sourceKind == "x_search" {
 		options := *sourceInsertOpts()
+		options.Priority = 2
 		options.MaxAttempts = 1
 		return SourceArgs{SourceID: sourceID, Force: true}, &options, nil
 	}
@@ -190,6 +193,23 @@ func InsertManualSourceFetch(ctx context.Context, pool *pgxpool.Pool, sourceID, 
 func InsertInitialSourceFetch(ctx context.Context, pool *pgxpool.Pool, sourceID string) error {
 	_, err := insertSourceFetch(ctx, pool, SourceArgs{SourceID: sourceID}, sourceInsertOpts())
 	return err
+}
+
+/** InsertPersonalScan wakes the scanner after an eligible subscription is saved. */
+func InsertPersonalScan(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := insertSourceFetch(ctx, pool, ScanArgs{}, personalScanInsertOpts())
+	return err
+}
+
+/** personalScanInsertOpts coalesces concurrent wakeups while permitting another scan after completion. */
+func personalScanInsertOpts() *river.InsertOpts {
+	return &river.InsertOpts{
+		Priority: 1,
+		UniqueOpts: river.UniqueOpts{
+			ByPeriod: time.Minute,
+			ByState:  sourceInsertOpts().UniqueOpts.ByState,
+		},
+	}
 }
 
 /** insertSourceFetch submits a collection job and returns its status handle. */
@@ -257,13 +277,38 @@ func (w *SourceWorker) Work(ctx context.Context, job *river.Job[SourceArgs]) err
 		return river.JobSnooze(5 * time.Minute)
 	}
 
-	collected, err := w.Service.CollectSourceJob(ctx, job.Args.SourceID, job.Args.Force, job.Args.UserID)
+	collected, err := w.Service.CollectSourceJob(ctx, job.Args.SourceID, job.Args.Force, job.Args.UserID, job.ID)
+	if errors.Is(err, collector.ErrAutomaticSourceDue) {
+		if _, err := w.Client.Insert(ctx, SourceArgs{SourceID: job.Args.SourceID}, sourceInsertOpts()); err != nil {
+			return err
+		}
+		return river.JobSnooze(5 * time.Second)
+	}
+	if errors.Is(err, collector.ErrSourceBusy) {
+		return river.JobSnooze(5 * time.Second)
+	}
 	if collected {
+		if scanErr := w.wakePersonalScan(ctx, job.Args.SourceID); scanErr != nil {
+			log.Printf("personal scan deferred source_id=%q: %v", job.Args.SourceID, scanErr)
+		}
 		if enqueueErr := enqueueSourceNames(ctx, w.Naming, w.Client, job.Args.SourceID); enqueueErr != nil {
 			log.Printf("source naming deferred to scan source_id=%q: %v", job.Args.SourceID, enqueueErr)
 		}
 	}
 	return finishSourceWork(err)
+}
+
+/** wakePersonalScan accelerates first follows while periodic scans handle ordinary arrivals. */
+func (w *SourceWorker) wakePersonalScan(ctx context.Context, sourceID string) error {
+	if !w.PersonalizationEnabled {
+		return nil
+	}
+	pending, err := w.Service.HasPendingColdStart(ctx, sourceID)
+	if err != nil || !pending {
+		return err
+	}
+	_, err = w.Client.Insert(ctx, ScanArgs{}, personalScanInsertOpts())
+	return err
 }
 
 func (w *XShardWorker) Work(ctx context.Context, job *river.Job[XShardArgs]) error {

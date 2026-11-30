@@ -136,6 +136,7 @@ func (Source) TableName() string { return "sources" }
 
 type FetchRun struct {
 	ID         int64           `gorm:"column:id;primaryKey"`
+	RiverJobID *int64          `gorm:"column:river_job_id"`
 	SourceID   string          `gorm:"column:source_id"`
 	Status     string          `gorm:"column:status"`
 	FinishedAt *time.Time      `gorm:"column:finished_at"`

@@ -418,7 +418,7 @@ func TestSuccessfulCollectionStartsNaming(t *testing.T) {
 			if tc.manual {
 				actor = userID
 			}
-			collected, err := service.CollectSourceJob(ctx, id, tc.manual, actor)
+			collected, err := service.CollectSourceJob(ctx, id, tc.manual, actor, 0)
 			if collected != tc.wantReady || (err == nil) != tc.wantReady {
 				t.Fatalf("collected=%t, err=%v", collected, err)
 			}
@@ -961,7 +961,7 @@ func TestJinaListingKeepsReceivedPageAcrossStorageFailure(t *testing.T) {
 		_ = orm.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON articles`, trigger)).Error
 		_ = orm.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, trigger)).Error
 	})
-	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0); !errors.Is(err, ErrFetchRecorded) {
+	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0, 0); !errors.Is(err, ErrFetchRecorded) {
 		t.Fatalf("failed storage run error = %v", err)
 	}
 	var receiptStatus string
@@ -974,7 +974,7 @@ func TestJinaListingKeepsReceivedPageAcrossStorageFailure(t *testing.T) {
 	if err := orm.Exec(fmt.Sprintf(`DROP FUNCTION %s()`, trigger)).Error; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0); err != nil {
+	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	var articleCount, receiptCount int
@@ -1127,7 +1127,7 @@ func TestCollectorFailureDoesNotExposeProviderSecret(t *testing.T) {
 	}
 }
 
-func TestReuseWindowSkipsFetchAndOnlyAdvancesAutomaticSchedule(t *testing.T) {
+func TestScheduledCheckDoesNotReuseAndManualCheckKeepsSchedule(t *testing.T) {
 	pool := collectorPool(t)
 	orm := collectorORM(t)
 	ctx := context.Background()
@@ -1143,7 +1143,10 @@ func TestReuseWindowSkipsFetchAndOnlyAdvancesAutomaticSchedule(t *testing.T) {
 	var calls int
 	service := testCollectorService(orm, pool, fakeDoer(func(*http.Request) (*http.Response, error) {
 		calls++
-		return nil, fmt.Errorf("network request should be reused")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`<rss version="2.0"><channel><title>Reuse</title></channel></rss>`)),
+		}, nil
 	}))
 	var lastOKBefore time.Time
 	if err := pool.QueryRow(ctx, `SELECT last_ok_at FROM sources WHERE id=$1`, sourceID).Scan(&lastOKBefore); err != nil {
@@ -1160,8 +1163,8 @@ func TestReuseWindowSkipsFetchAndOnlyAdvancesAutomaticSchedule(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT status FROM fetch_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 1`, sourceID).Scan(&automaticStatus); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 0 || automaticStatus != "skipped" || !lastOKAfter.Equal(lastOKBefore) || !nextFetch.Equal(lastOKBefore.Add(time.Hour)) {
-		t.Fatalf("automatic reuse calls=%d status=%q lastOK=%s/%s next=%s", calls, automaticStatus, lastOKBefore, lastOKAfter, nextFetch)
+	if calls != 1 || automaticStatus != "ok" || !lastOKAfter.After(lastOKBefore) || !nextFetch.Equal(lastOKAfter.Add(time.Hour)) {
+		t.Fatalf("automatic calls=%d status=%q lastOK=%s/%s next=%s", calls, automaticStatus, lastOKBefore, lastOKAfter, nextFetch)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE sources SET next_fetch_at=now()+interval '3 hours' WHERE id=$1`, sourceID); err != nil {
 		t.Fatal(err)
@@ -1177,7 +1180,7 @@ func TestReuseWindowSkipsFetchAndOnlyAdvancesAutomaticSchedule(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT status FROM fetch_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 1`, sourceID).Scan(&manualStatus); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 0 || manualStatus != "skipped" || time.Until(manualNext) < 2*time.Hour {
+	if calls != 1 || manualStatus != "skipped" || time.Until(manualNext) < 2*time.Hour {
 		t.Fatalf("manual reuse calls=%d status=%q next=%s", calls, manualStatus, manualNext)
 	}
 }
@@ -1199,7 +1202,6 @@ func TestManualReuseNeverExtendsTheRealFetchWindow(t *testing.T) {
 	policy := config.SourceSchedule{
 		AutoMinInterval:   15,
 		ManualReuseWindow: 10,
-		AutoReuseWindow:   10,
 	}
 	repo := NewRepository(orm, pool, policy)
 	calls := 0
@@ -1240,8 +1242,8 @@ func TestManualReuseNeverExtendsTheRealFetchWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok, fetched, next = checkTimes()
-	if calls != 1 || !ok.After(firstOK) || !fetched.Equal(ok) || !next.Equal(ok.Add(30*time.Minute)) {
-		t.Fatalf("manual fetch failed to advance the plan: calls=%d ok=%v fetched=%v next=%v", calls, ok, fetched, next)
+	if calls != 1 || !ok.After(firstOK) || !fetched.Equal(ok) || !next.Equal(firstNext) {
+		t.Fatalf("manual fetch changed the automatic plan: calls=%d ok=%v fetched=%v next=%v", calls, ok, fetched, next)
 	}
 
 	// The next click reuses the new upstream response. The old automatic slot stays deferred.
@@ -1259,12 +1261,118 @@ func TestManualReuseNeverExtendsTheRealFetchWindow(t *testing.T) {
 		t.Fatalf("reuse or scanning changed the new schedule: calls=%d due=%v err=%v", calls, due, err)
 	}
 
-	// A due job still checks the age of the real response against the automatic cap.
-	if _, err := pool.Exec(ctx, `UPDATE sources SET last_ok_at=now()-interval '29 minutes',next_fetch_at=now() WHERE id=$1`, sourceID); err != nil {
+	// A due job checks upstream even with a fresh manual response.
+	if _, err := pool.Exec(ctx, `UPDATE sources SET last_ok_at=now(),next_fetch_at=now() WHERE id=$1`, sourceID); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.CollectSource(ctx, sourceID); err != nil || calls != 2 {
 		t.Fatalf("automatic window should require an upstream request: calls=%d err=%v", calls, err)
+	}
+}
+
+/** TestSourceJobsKeepAutomaticDeadlineAcrossManualRuns exercises the shared lock and retries. */
+func TestSourceJobsKeepAutomaticDeadlineAcrossManualRuns(t *testing.T) {
+	pool := collectorPool(t)
+	ctx := context.Background()
+	manualID := time.Now().UnixNano()
+	sourceID := fmt.Sprintf("collector_concurrent_%d", manualID)
+	_, err := pool.Exec(ctx, `INSERT INTO sources(id,name,kind,config,enabled,interval_minutes,next_fetch_at,fail_count)
+		VALUES($1,'Concurrency','rss','{"feedUrl":"https://example.invalid/concurrent.xml"}',true,30,now()+interval '20 minutes',2)`, sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM sources WHERE id=$1`, sourceID) })
+	addCollectorSubscription(t, pool, sourceID)
+	started := make(chan struct{})
+	finishManual := make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(finishManual) }) })
+	var calls int
+	service := testCollectorService(collectorORM(t), pool, fakeDoer(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-finishManual
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`<rss version="2.0"><channel><title>Concurrency</title></channel></rss>`)),
+		}, nil
+	}))
+	manualResult := make(chan error, 1)
+	go func() {
+		_, err := service.CollectSourceJob(ctx, sourceID, true, 0, manualID)
+		manualResult <- err
+	}()
+	select {
+	case <-started:
+	case err := <-manualResult:
+		t.Fatalf("manual request did not enter upstream: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual request did not start")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE sources SET next_fetch_at=now() WHERE id=$1`, sourceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0, manualID+1); !errors.Is(err, ErrSourceBusy) {
+		t.Fatalf("scheduled task should wait for the source lock: %v", err)
+	}
+	release.Do(func() { close(finishManual) })
+	if err := <-manualResult; err != nil {
+		t.Fatal(err)
+	}
+	var failures int
+	if err := pool.QueryRow(ctx, `SELECT fail_count FROM sources WHERE id=$1`, sourceID).Scan(&failures); err != nil || failures != 2 {
+		t.Fatalf("manual success changed automatic failures to %d: %v", failures, err)
+	}
+	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0, manualID+2); !errors.Is(err, ErrAutomaticSourceDue) {
+		t.Fatalf("manual task should yield to the due scheduled task: %v", err)
+	}
+	for range 2 {
+		if _, err := service.CollectSourceJob(ctx, sourceID, false, 0, manualID+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0, manualID+2); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM fetch_runs WHERE river_job_id=$1`, manualID+2).Scan(&status); err != nil || status != "skipped" || calls != 2 {
+		t.Fatalf("real checks=%d, manual audit status=%q: %v", calls, status, err)
+	}
+}
+
+/** TestManualRateLimitCooldownUsesRetryAfter verifies a new manual job shares the same deadline. */
+func TestManualRateLimitCooldownUsesRetryAfter(t *testing.T) {
+	pool := collectorPool(t)
+	ctx := context.Background()
+	jobID := time.Now().UnixNano()
+	sourceID := fmt.Sprintf("collector_cooldown_%d", jobID)
+	_, err := pool.Exec(ctx, `INSERT INTO sources(id,name,kind,config,next_fetch_at,fail_count)
+		VALUES($1,'Throttle','rss','{"feedUrl":"https://example.invalid/throttle.xml"}',now()+interval '10 minutes',2)`, sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM sources WHERE id=$1`, sourceID) })
+	addCollectorSubscription(t, pool, sourceID)
+	calls := 0
+	service := testCollectorService(collectorORM(t), pool, fakeDoer(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": {"180"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}))
+	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0, jobID); !errors.Is(err, ErrFetchRecorded) {
+		t.Fatalf("expected an audited upstream failure: %v", err)
+	}
+	if _, err := service.CollectSourceJob(ctx, sourceID, true, 0, jobID+1); err != nil {
+		t.Fatal(err)
+	}
+	var deadline time.Time
+	if err := pool.QueryRow(ctx, `SELECT (detail->>'manualRetryAt')::timestamptz FROM fetch_runs WHERE river_job_id=$1`, jobID).Scan(&deadline); err != nil || time.Until(deadline) < 2*time.Minute || calls != 1 {
+		t.Fatalf("upstream calls=%d, cooldown=%v: %v", calls, deadline, err)
 	}
 }
 
@@ -1285,7 +1393,6 @@ func TestFetchCompletionUsesCurrentSubscriptions(t *testing.T) {
 	policy := config.SourceSchedule{
 		AutoMinInterval:   15,
 		ManualReuseWindow: 10,
-		AutoReuseWindow:   10,
 	}
 	repo := NewRepository(orm, pool, policy)
 	changeSubscription := func(enabled bool, minutes int) error {
@@ -1369,10 +1476,9 @@ func TestFetchCompletionUsesCurrentSubscriptions(t *testing.T) {
 	if err := changeSubscription(true, 20); err != nil {
 		t.Fatal(err)
 	}
-	checkDelay(15 * time.Minute)
 	due, err := repo.DueSourceIDs(ctx)
-	if err != nil || slices.Contains(due, sourceID) {
-		t.Fatalf("recently reactivated source bypassed the platform minimum: due=%v err=%v", due, err)
+	if err != nil || !slices.Contains(due, sourceID) {
+		t.Fatalf("reactivated source did not initialize a fresh automatic plan: due=%v err=%v", due, err)
 	}
 	markDue()
 	due, err = repo.DueSourceIDs(ctx)
@@ -1734,7 +1840,7 @@ func TestXCoverageAndPaidReceiptCompleteInOneTransaction(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM receipts WHERE id=$1`, receiptID) })
 	repository := NewRepository(orm, pool, config.SourceSchedule{})
-	run, started, err := repository.BeginSourceRun(ctx, sourceID, true)
+	run, started, err := repository.BeginSourceRun(ctx, sourceID, true, 0)
 	if err != nil || !started {
 		t.Fatalf("begin X fetch run = %v, %v", started, err)
 	}
@@ -1896,7 +2002,7 @@ func TestRSSTailCommitsBefore304AndRetainsOldValidatorAfterStorageFailure(t *tes
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": []string{`"new"`}}, Body: io.NopCloser(strings.NewReader(feed.String()))}, nil
 	}))
 
-	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0); !errors.Is(err, ErrFetchRecorded) {
+	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0, 0); !errors.Is(err, ErrFetchRecorded) {
 		t.Fatalf("tail storage failure = %v, want recorded fetch error", err)
 	}
 	markDue := func() {
@@ -1920,11 +2026,11 @@ func TestRSSTailCommitsBefore304AndRetainsOldValidatorAfterStorageFailure(t *tes
 		t.Fatal(err)
 	}
 	markDue()
-	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0); err != nil {
+	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	markDue()
-	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0); err != nil {
+	if _, err := service.CollectSourceJob(ctx, sourceID, false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM articles WHERE source_id=$1`, sourceID).Scan(&count); err != nil || count != 61 {

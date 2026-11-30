@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"aihot/backend-go/internal/articlebody"
+	"aihot/backend-go/internal/collector"
 	"aihot/backend-go/internal/config"
 	"aihot/backend-go/internal/contentpipeline"
 	"aihot/backend-go/internal/db"
@@ -603,6 +606,177 @@ func TestPersonalScanEnqueuesOnlyNewMatchingArticlesOnce(t *testing.T) {
 	})
 }
 
+type firstFollowFeed string
+
+/** Do supplies a local fake Feed response with no external HTTP request. */
+func (f firstFollowFeed) Do(_ *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(f)))}, nil
+}
+
+/** TestFirstFollowBuildsHotWithoutManualLabels covers stored items, first imports, and zero matches. */
+func TestFirstFollowBuildsHotWithoutManualLabels(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		firstImport         bool
+		knownLabels         bool
+		cancelAfterDispatch bool
+		want                int
+	}{
+		{name: "stored", want: 3},
+		{name: "first-import", firstImport: true, want: 3},
+		{name: "known-label-zero-matches", firstImport: true, knownLabels: true},
+		{name: "unfollow-before-model", cancelAfterDispatch: true, want: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := fixture(t)
+			ctx := context.Background()
+			if _, err := f.pool.Exec(ctx, `DELETE FROM user_source_subscriptions WHERE source_id=$1`, f.source); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.pool.Exec(ctx, `DELETE FROM user_interests WHERE user_id=$1`, f.users[0]); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			service := NewService(NewRepository(f.orm, f.pool), f.cfg, func(_ context.Context, model provider.Config, prompt string) (provider.Completion, error) {
+				calls++
+				if model.Model != "model-0" {
+					t.Fatal("cold start used another account's model")
+				}
+				if strings.Contains(prompt, `"selected"`) {
+					return provider.Completion{Text: `{"selected":[1,2,3]}`}, nil
+				}
+				return provider.Completion{Text: `{"relevanceScore":92,"title":"首批个人热点","summary":"测试摘要"}`}, nil
+			})
+			labelID := f.prefix + "-narrow"
+			catalog := tagging.Builtins(nil, []topics.Definition{
+				{Slug: labelID, Name: "稀有的主题", Group: "field", Aliases: []string{"稀有的主题"}, Definition: "只匹配一个明确的测试主题"},
+			})
+			service.Labels = tagging.NewService(tagging.NewRepository(f.orm), catalog, nil)
+			if _, err := service.Labels.Prepare(ctx); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = f.pool.Exec(ctx, `DELETE FROM interest_labels WHERE id=$1`, labelID) })
+			if test.knownLabels {
+				id := f.article(t, "tag-evidence", "稀有的主题", time.Now().Add(-72*time.Hour))
+				if _, err := f.pool.Exec(ctx, `INSERT INTO article_interest_labels(article_id,label_id) VALUES($1,$2) ON CONFLICT DO NOTHING`, id, labelID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			freshFeed := test.firstImport && !test.knownLabels
+			for i := 0; i < 5 && !freshFeed; i++ {
+				id := f.article(t, fmt.Sprintf("first_%d", i), "最新技术消息", time.Now().Add(-time.Duration(i+1)*time.Hour))
+				if test.firstImport {
+					if _, err := f.pool.Exec(ctx, `UPDATE articles SET backfill=true,backfill_reason='first-import',
+						published_at=CASE WHEN $2::boolean THEN NULL ELSE discovered_at END WHERE id=$1`, id, i == 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			subscriptions := usersources.NewService(f.orm, f.cfg.SourceSchedule)
+			wakes := 0
+			initialFetches := 0
+			subscriptions.SetCollectorEnabled(freshFeed)
+			subscriptions.SetInitialEnqueuer(func(_ context.Context, sourceID string) error {
+				if sourceID != f.source {
+					t.Fatal("initial fetch selected a different source")
+				}
+				initialFetches++
+				return nil
+			})
+			subscriptions.SetPersonalScanEnqueuer(func(context.Context) error {
+				wakes++
+				return nil
+			})
+			var subscriptionID int64
+			for range 2 {
+				followed, err := subscriptions.SubscribeExisting(ctx, f.users[0], usersources.SubscribeExistingInput{SourceID: f.source})
+				if err != nil || !followed.ColdStartPending || (len(followed.Tags) > 0) != test.knownLabels {
+					t.Fatalf("followed = %+v, %v", followed, err)
+				}
+				subscriptionID = followed.ID
+			}
+			if freshFeed {
+				if initialFetches != 1 || wakes != 0 {
+					t.Fatalf("empty source requested %d fetches and %d scans", initialFetches, wakes)
+				}
+				var items strings.Builder
+				for i := 0; i < 5; i++ {
+					fmt.Fprintf(&items, `<item><title>技术新闻 %d</title><link>https://worker.example.invalid/%s/%d</link><description>测试摘要 %d</description><pubDate>%s</pubDate></item>`,
+						i, f.prefix, i, i, time.Now().UTC().Add(-time.Duration(i+1)*time.Hour).Format(time.RFC1123Z))
+				}
+				feed := firstFollowFeed(`<rss version="2.0"><channel><title>技术信源</title>` + items.String() + `</channel></rss>`)
+				reader := collector.NewService(collector.NewRepository(f.orm, f.pool, f.cfg.SourceSchedule), feed, materials.NewService(materials.NewRepository(f.orm)))
+				if err := reader.CollectSource(ctx, f.source); err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM articles WHERE source_id=$1 AND backfill_reason='first-import'`, f.source).Scan(&count); err != nil || count != 5 {
+					t.Fatalf("first feed produced %d first imports: %v", count, err)
+				}
+			} else if wakes != 1 || initialFetches != 0 {
+				t.Fatalf("stored articles requested %d fetches and %d scans", initialFetches, wakes)
+			}
+			var submitted []ArticleArgs
+			var batches []TriageBatchArgs
+			if err := service.ScanWithTriage(ctx, func(_ context.Context, _ pgx.Tx, args ArticleArgs) error {
+				submitted = append(submitted, args)
+				return nil
+			}, func(_ context.Context, _ pgx.Tx, args TriageBatchArgs) error {
+				batches = append(batches, args)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if test.want > 0 && (len(batches) != 1 || len(batches[0].Items) != test.want || len(submitted) > 0) {
+				t.Fatalf("fallback did not send %d candidates to initial screening", test.want)
+			}
+			if test.cancelAfterDispatch {
+				if err := subscriptions.Delete(ctx, f.users[0], subscriptionID); err != nil {
+					t.Fatal(err)
+				}
+				test.want = 0
+			}
+			for _, batch := range batches {
+				if err := service.ProcessTriageBatch(ctx, batch, 1, 1, func(_ context.Context, args ArticleArgs) error {
+					submitted = append(submitted, args)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(submitted) != test.want {
+				t.Fatalf("submitted %d articles, want %d", len(submitted), test.want)
+			}
+			for i, args := range submitted {
+				if !args.ColdStart || (test.firstImport && strings.HasSuffix(args.ArticleID, "_first_0")) {
+					t.Fatalf("ineligible cold start article: %+v", args)
+				}
+				if err := service.ProcessArticle(ctx, args, int64(i+1), 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hot := personal.NewService(personal.NewRepository(f.orm), f.cfg, nil)
+			for i, userID := range f.users {
+				page, err := hot.Hot(ctx, userID, personal.HotQuery{Page: 1}, time.Now())
+				want := 0
+				if i == 0 {
+					want = test.want
+				}
+				if err != nil || len(page.Items) != want {
+					t.Fatalf("hot count for account %d = %d, want %d: %v", i, len(page.Items), want, err)
+				}
+			}
+			wantCalls := test.want
+			if !test.cancelAfterDispatch {
+				wantCalls += len(batches)
+			}
+			if calls != wantCalls {
+				t.Fatalf("model calls=%d, want %d", calls, wantCalls)
+			}
+		})
+	}
+}
+
 /** TestSourceAutomaticallyFollowsStableLabels verifies automatic and manual follows through the same scan. */
 func TestSourceAutomaticallyFollowsStableLabels(t *testing.T) {
 	f := fixture(t)
@@ -776,6 +950,15 @@ func TestRiverConsumesPersonalArticleWithFakeModel(t *testing.T) {
 	t.Cleanup(func() { _, _ = f.pool.Exec(ctx, `DELETE FROM river_job WHERE queue=$1`, queue) })
 }
 
+type legacySourceJobArgs struct {
+	SourceID string `json:"sourceId" river:"unique"`
+	Force    bool   `json:"force,omitempty"`
+}
+
+/** Kind reproduces the persisted deduplication key of pre-upgrade source jobs. */
+func (legacySourceJobArgs) Kind() string { return SourceArgs{}.Kind() }
+
+/** TestSourceJobsAllowNextRunAfterCompletion covers legacy keys, current deduplication and exact status. */
 func TestSourceJobsAllowNextRunAfterCompletion(t *testing.T) {
 	f := fixture(t)
 	ctx := context.Background()
@@ -783,7 +966,6 @@ func TestSourceJobsAllowNextRunAfterCompletion(t *testing.T) {
 	f.cfg.SourceSchedule = config.SourceSchedule{
 		AutoMinInterval:   15,
 		ManualReuseWindow: 10,
-		AutoReuseWindow:   10,
 	}
 	if _, err := f.pool.Exec(ctx, `UPDATE user_source_subscriptions SET interval_minutes=5 WHERE source_id=$1`, f.source); err != nil {
 		t.Fatal(err)
@@ -796,22 +978,42 @@ func TestSourceJobsAllowNextRunAfterCompletion(t *testing.T) {
 	if err := f.pool.QueryRow(ctx, `SELECT interval_minutes FROM sources WHERE id=$1`, f.source).Scan(&interval); err != nil || interval != 15 {
 		t.Fatalf("worker did not reconcile schedule before scanning: interval=%d err=%v", interval, err)
 	}
-	args := SourceArgs{SourceID: f.source}
-	first, err := client.Insert(ctx, args, sourceInsertOpts())
+	legacy, err := client.Insert(ctx, legacySourceJobArgs{SourceID: f.source, Force: true}, sourceInsertOpts())
 	if err != nil {
 		t.Fatal(err)
+	}
+	args := SourceArgs{SourceID: f.source}
+	first, err := client.Insert(ctx, args, sourceInsertOpts())
+	if err != nil || first.Job.ID == legacy.Job.ID {
+		t.Fatalf("legacy manual job prevented automatic scheduling: %v", err)
 	}
 	second, err := client.Insert(ctx, args, sourceInsertOpts())
 	if err != nil || second.Job.ID != first.Job.ID {
 		t.Fatalf("active source jobs are not unique: %v", err)
 	}
 	manual, err := client.Insert(ctx, SourceArgs{SourceID: f.source, Force: true}, sourceInsertOpts())
-	if err != nil || manual.Job.ID != first.Job.ID {
-		t.Fatalf("manual and automatic source jobs were not coalesced: %v", err)
+	if err != nil || manual.Job.ID == first.Job.ID {
+		t.Fatalf("manual and automatic source jobs should be independent: %v", err)
 	}
 	manualAgain, err := client.Insert(ctx, SourceArgs{SourceID: f.source, Force: true}, sourceInsertOpts())
-	if err != nil || manualAgain.Job.ID != first.Job.ID {
+	if err != nil || manualAgain.Job.ID != manual.Job.ID {
 		t.Fatalf("duplicate manual fetch was not deduplicated: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO fetch_runs(source_id,river_job_id,status,finished_at,found_count,new_count,error)
+		VALUES ($1,$2,'failed',now(),0,0,'manual failed'),($1,$3,'ok',now(),9,9,NULL)`, f.source, manual.Job.ID, first.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=$1`, manual.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	subscriptions := usersources.NewService(f.orm, f.cfg.SourceSchedule)
+	subs, err := subscriptions.List(ctx, f.users[0])
+	if err != nil || len(subs) != 1 {
+		t.Fatalf("subscriptions=%v: %v", subs, err)
+	}
+	status, err := subscriptions.FetchStatus(ctx, f.users[0], subs[0].ID, manual.Job.ID)
+	if err != nil || status.Status != "failed" || status.Error != "manual failed" || status.FoundCount != 0 {
+		t.Fatalf("manual status came from another job: %+v: %v", status, err)
 	}
 	if _, err := f.pool.Exec(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=$1`, first.Job.ID); err != nil {
 		t.Fatal(err)

@@ -26,6 +26,7 @@ import (
 const (
 	defaultUserDailyModelCallLimit = 100
 	coldStartSliceLimit            = 10
+	coldStartWithoutLabelsLimit    = 3
 	perSourceUserRoundCap          = 25
 	triageThreshold                = 5
 	triageBatchSize                = 25
@@ -115,24 +116,28 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 		byUser := make(map[int64]*userScanBucket)
 		var indexedIDs []string
 		sourceLabels := make(map[string][]string)
-		appendCandidate := func(row scanUserArticle) error {
-			var automatic []string
-			useSourceLabels := s.Labels != nil && row.FilterMode != "all"
-			if useSourceLabels {
-				var loaded bool
-				automatic, loaded = sourceLabels[row.SourceID]
-				if !loaded {
-					var err error
-					automatic, err = s.repository.SourceLabelIDsTx(ctx, tx, row.SourceID)
-					if err != nil {
-						return err
-					}
-					sourceLabels[row.SourceID] = automatic
-				}
+		automaticLabels := func(row scanUserArticle) ([]string, error) {
+			if s.Labels == nil || row.FilterMode == "all" {
+				return nil, nil
 			}
-			hits, ok := s.matchesWithSourceLabels(labels, row.Title, row.Excerpt, row.Body, row.Keywords, row.EntityIDs, row.LabelIDs, automatic, useSourceLabels)
+			if ids, ok := sourceLabels[row.SourceID]; ok {
+				return ids, nil
+			}
+			ids, err := s.repository.SourceLabelIDsTx(ctx, tx, row.SourceID)
+			if err == nil {
+				sourceLabels[row.SourceID] = ids
+			}
+			return ids, err
+		}
+		appendCandidate := func(row scanUserArticle) (bool, error) {
+			automatic, err := automaticLabels(row)
+			if err != nil {
+				return false, err
+			}
+			useSourceLabels := s.Labels != nil && row.FilterMode != "all"
+			hits, ok := s.matchPersonalArticle(labels, row.Title, row.Excerpt, row.Body, row.Keywords, row.EntityIDs, row.LabelIDs, automatic, useSourceLabels, row.ColdStart)
 			if !ok && row.FilterMode != "all" {
-				return nil
+				return false, nil
 			}
 			bucket := byUser[row.UserID]
 			if bucket == nil {
@@ -143,10 +148,10 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 				byUser[row.UserID] = bucket
 			}
 			if bucket.seenArticles[row.ArticleID] {
-				return nil
+				return true, nil
 			}
 			if bucket.perSourceCount[row.SourceID] >= perSourceUserRoundCap {
-				return nil
+				return true, nil
 			}
 			bucket.perSourceCount[row.SourceID]++
 			bucket.seenArticles[row.ArticleID] = true
@@ -163,7 +168,7 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 				coldStart:         row.ColdStart,
 				filterMode:        row.FilterMode,
 			})
-			return nil
+			return true, nil
 		}
 
 		// Collect incremental unscanned articles first so live arrivals retain incremental semantics.
@@ -178,7 +183,7 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 				return err
 			}
 			for _, candidate := range candidates {
-				if err := appendCandidate(candidate); err != nil {
+				if _, err := appendCandidate(candidate); err != nil {
 					return err
 				}
 			}
@@ -187,32 +192,63 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 			}
 		}
 
-		// Slice up to 10 recent non-backfill articles for late or cold-start subscriptions.
+		// Newly collected articles can supply automatic tags before their first screening.
+		if s.Labels != nil {
+			if err := s.Labels.IndexSelected(ctx, labels, indexedIDs); err != nil {
+				return err
+			}
+			clear(sourceLabels)
+		}
+		if err := s.repository.ExpireColdStartsTx(ctx, tx); err != nil {
+			return err
+		}
+
+		// Keep pending subscriptions eligible until a batch can be submitted or the window expires.
 		coldSubs, err := s.repository.ColdStartSubscriptionsTx(ctx, tx)
 		if err != nil {
 			return err
 		}
 		clearedSubIDs := make([]int64, 0, len(coldSubs))
+		type subscriptionKey struct {
+			userID   int64
+			sourceID string
+		}
+		pending := make(map[subscriptionKey]int64, len(coldSubs))
 		for _, sub := range coldSubs {
 			sliceItems, err := s.repository.ColdStartArticlesTx(ctx, tx, sub, coldStartSliceLimit)
 			if err != nil {
 				return err
 			}
-			for _, candidate := range sliceItems {
-				indexedIDs = append(indexedIDs, candidate.ArticleID)
-				if err := appendCandidate(candidate); err != nil {
-					return err
-				}
+			if len(sliceItems) == 0 {
+				continue
 			}
-			clearedSubIDs = append(clearedSubIDs, sub.SubscriptionID)
-		}
-		if s.Labels != nil {
-			if err := s.Labels.IndexSelected(ctx, labels, indexedIDs); err != nil {
+			automatic, err := automaticLabels(sliceItems[0])
+			if err != nil {
 				return err
 			}
+			if sub.FilterMode != "all" && len(automatic) == 0 && !hasConfiguredInterests(sub.Keywords, sub.EntityIDs) && len(sub.LabelIDs) == 0 {
+				sliceItems = sliceItems[:min(len(sliceItems), coldStartWithoutLabelsLimit)]
+			}
+			matched := false
+			for _, candidate := range sliceItems {
+				accepted, err := appendCandidate(candidate)
+				if err != nil {
+					return err
+				}
+				matched = matched || accepted
+			}
+			if matched {
+				pending[subscriptionKey{sub.UserID, sub.SourceID}] = sub.SubscriptionID
+			} else {
+				clearedSubIDs = append(clearedSubIDs, sub.SubscriptionID)
+			}
 		}
-		if err := s.repository.ClearColdStartPendingTx(ctx, tx, clearedSubIDs); err != nil {
-			return err
+		markSubmitted := func(userID int64, sourceID string) {
+			key := subscriptionKey{userID, sourceID}
+			if id, ok := pending[key]; ok {
+				clearedSubIDs = append(clearedSubIDs, id)
+				delete(pending, key)
+			}
 		}
 
 		userIDs := make([]int64, 0, len(byUser))
@@ -238,6 +274,7 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 					if err := enqueueArticle(ctx, tx, args); err != nil {
 						return err
 					}
+					markSubmitted(userID, args.SourceID)
 				}
 			}
 			if enqueueTriage != nil {
@@ -245,10 +282,13 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 					if err := enqueueTriage(ctx, tx, args); err != nil {
 						return err
 					}
+					for _, item := range args.Items {
+						markSubmitted(userID, item.SourceID)
+					}
 				}
 			}
 		}
-		return nil
+		return s.repository.ClearColdStartPendingTx(ctx, tx, clearedSubIDs)
 	})
 }
 
@@ -279,6 +319,15 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 		if existing[item.ArticleID] {
 			continue
 		}
+		if item.ColdStart {
+			eligible, err := s.coldTriageEligible(ctx, args, item)
+			if err != nil {
+				return err
+			}
+			if !eligible {
+				continue
+			}
+		}
 		candidates = append(candidates, item)
 	}
 	if len(candidates) == 0 {
@@ -298,8 +347,10 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 		return nil
 	}
 
-	// Skip the triage LLM call when remaining candidates fit under the threshold or only 1 quota slot remains.
-	if len(candidates) <= triageThreshold || remaining == 1 {
+	needsTriage := slices.ContainsFunc(candidates, func(item TriageCandidate) bool {
+		return needsColdStartTriage(item.ColdStart, item.FilterMode, item.MatchedHints)
+	})
+	if (!needsTriage && len(candidates) <= triageThreshold) || remaining == 1 {
 		if enqueueArticle == nil {
 			return nil
 		}
@@ -321,7 +372,7 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 		return nil
 	}
 
-	maxPick := min(triageTopK, remaining-1)
+	maxPick := min(triageTopK, remaining-1, len(candidates))
 	prompt := buildTriagePrompt(candidates, maxPick, state.Keywords, state.EntityIDs, s.entities)
 	secret, err := modelconfig.Decrypt(s.config.UserAPIKeyEncryptionKey, state.EncryptedKey)
 	if err != nil {
@@ -371,6 +422,27 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 	return nil
 }
 
+/** coldTriageEligible rechecks article age, subscription and effective labels before model calls. */
+func (s *Service) coldTriageEligible(ctx context.Context, batch TriageBatchArgs, item TriageCandidate) (bool, error) {
+	input, err := s.repository.ArticleInput(ctx, ArticleArgs{
+		UserID:            batch.UserID,
+		ArticleID:         item.ArticleID,
+		SourceID:          item.SourceID,
+		ModelVersion:      batch.ModelVersion,
+		PreferenceVersion: batch.PreferenceVersion,
+		ColdStart:         true,
+		FilterMode:        item.FilterMode,
+	})
+	if errors.Is(err, errRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, matched, err := s.matchArticleInput(ctx, input, true, item.SourceID)
+	return matched, err
+}
+
 func (s *Service) ProcessArticle(ctx context.Context, args ArticleArgs, jobID int64, attempt int) error {
 	if !s.config.PersonalizationEnabled {
 		return nil
@@ -387,17 +459,9 @@ func (s *Service) ProcessArticle(ctx context.Context, args ArticleArgs, jobID in
 		return err
 	}
 
-	var labels tagging.MatchRules
-	if s.Labels != nil && len(input.LabelIDs)+len(input.EntityIDs)+len(input.SourceLabelIDs) > 0 {
-		labels, err = s.Labels.LoadMatchRules(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	useSourceLabels := s.Labels != nil && args.SourceID != "" && input.FilterMode != "all"
-	hits, matched := s.matchesWithSourceLabels(labels, input.Title, input.Excerpt, input.Body, input.Keywords, input.EntityIDs, input.LabelIDs, input.SourceLabelIDs, useSourceLabels)
-	if !matched && input.FilterMode != "all" {
-		return nil
+	hits, matched, err := s.matchArticleInput(ctx, input, args.ColdStart, args.SourceID)
+	if err != nil || !matched {
+		return err
 	}
 	dayStartUTC, err := shanghaiDayStartUTC(time.Now())
 	if err != nil {
@@ -749,6 +813,30 @@ func (s *Service) matchesUserInterests(title, excerpt, body string, keywords, en
 	return hits, len(hits) > 0
 }
 
+/** matchArticleInput applies the same eligibility rules during triage and article processing. */
+func (s *Service) matchArticleInput(ctx context.Context, input articleInput, coldStart bool, sourceID string) ([]string, bool, error) {
+	var labels tagging.MatchRules
+	if s.Labels != nil && len(input.LabelIDs)+len(input.EntityIDs)+len(input.SourceLabelIDs) > 0 {
+		var err error
+		labels, err = s.Labels.LoadMatchRules(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	useSourceLabels := s.Labels != nil && sourceID != "" && input.FilterMode != "all"
+	hits, matched := s.matchPersonalArticle(labels, input.Title, input.Excerpt, input.Body, input.Keywords, input.EntityIDs, input.LabelIDs, input.SourceLabelIDs, useSourceLabels, coldStart)
+	return hits, matched || input.FilterMode == "all", nil
+}
+
+/** matchPersonalArticle only permits unlabeled cold starts for users without manual interests. */
+func (s *Service) matchPersonalArticle(labels tagging.MatchRules, title, excerpt, body string, keywords, entities, manual, automatic []string, useSourceLabels, coldStart bool) ([]string, bool) {
+	if !coldStart {
+		return s.matchesWithSourceLabels(labels, title, excerpt, body, keywords, entities, manual, automatic, useSourceLabels)
+	}
+	hits, _ := s.matchesWithSourceLabels(labels, title, excerpt, body, keywords, entities, manual, automatic, useSourceLabels)
+	return hits, len(hits) > 0 || (len(automatic) == 0 && len(manual) == 0 && !hasConfiguredInterests(keywords, entities))
+}
+
 /** matchesWithSourceLabels adds automatic source follows to explicit keyword and label matches. */
 func (s *Service) matchesWithSourceLabels(labels tagging.MatchRules, title, excerpt, body string, keywords, entities, manual, automatic []string, useSourceLabels bool) ([]string, bool) {
 	hits, matched := s.matchesWithLabels(labels, title, excerpt, body, keywords, entities, manual)
@@ -810,7 +898,10 @@ func planUserDispatches(userID int64, items []userScanCandidate, remaining int, 
 		}
 	}
 
-	if !allowTriage || len(items) <= triageThreshold || remaining == 1 {
+	needsTriage := func(item userScanCandidate) bool {
+		return needsColdStartTriage(item.coldStart, item.filterMode, item.matchedHints)
+	}
+	if !allowTriage || (len(items) <= triageThreshold && !slices.ContainsFunc(items, needsTriage)) || remaining == 1 {
 		limit := min(len(items), remaining)
 		if !allowTriage && len(items) > triageTopK {
 			limit = min(limit, triageTopK)
@@ -824,7 +915,7 @@ func planUserDispatches(userID int64, items []userScanCandidate, remaining int, 
 	for start := 0; start < len(items) && remaining > 0; start += triageBatchSize {
 		end := min(start+triageBatchSize, len(items))
 		chunk := items[start:end]
-		if len(chunk) <= triageThreshold || remaining == 1 {
+		if (len(chunk) <= triageThreshold && !slices.ContainsFunc(chunk, needsTriage)) || remaining == 1 {
 			limit := min(len(chunk), remaining)
 			for _, item := range chunk[:limit] {
 				articles = append(articles, toArticleArgs(item))
@@ -855,10 +946,15 @@ func planUserDispatches(userID int64, items []userScanCandidate, remaining int, 
 			BatchKey:          triageBatchKey(userID, modelVersion, prefVersion, triageItems),
 			Items:             triageItems,
 		})
-		budgetCost := 1 + min(triageTopK, remaining-1)
+		budgetCost := 1 + min(triageTopK, remaining-1, len(chunk))
 		remaining -= budgetCost
 	}
 	return articles, triages
+}
+
+/** needsColdStartTriage lets the model assess a small batch without a label match. */
+func needsColdStartTriage(coldStart bool, filterMode string, hints []string) bool {
+	return coldStart && filterMode == "label" && len(hints) == 0
 }
 
 func triageBatchKey(userID int64, modelVersion, prefVersion int, items []TriageCandidate) string {

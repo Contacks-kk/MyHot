@@ -123,7 +123,11 @@ func (j *Jina) request(ctx context.Context, targetURL, format string, cacheToler
 		return receipts.Outcome{}, jinaProviderError{message: "Jina response exceeded the listing size limit", rejected: true}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return receipts.Outcome{}, jinaProviderError{message: fmt.Sprintf("Jina returned HTTP %d", response.StatusCode), rejected: true}
+		return receipts.Outcome{}, jinaProviderError{
+			message:  fmt.Sprintf("Jina returned HTTP %d", response.StatusCode),
+			rejected: true,
+			cause:    sourceHTTPFailure(response),
+		}
 	}
 	var parsed struct {
 		Text string `json:"text"`
@@ -166,10 +170,14 @@ func (j *Jina) Complete(ctx context.Context, receiptID int64) error {
 type jinaProviderError struct {
 	message  string
 	rejected bool
+	cause    error
 }
 
 /** Error returns the safe diagnostic stored on a receipt. */
 func (e jinaProviderError) Error() string { return e.message }
+
+/** Unwrap exposes the upstream retry deadline without changing the diagnostic. */
+func (e jinaProviderError) Unwrap() error { return e.cause }
 
 /** SafeMessage exposes the provider-safe message without request credentials or body data. */
 func (e jinaProviderError) SafeMessage() string { return e.message }

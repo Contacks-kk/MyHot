@@ -52,6 +52,12 @@ interface QuoteSnapshot {
   mode: string;
 }
 
+interface MarketSession {
+  closed: boolean;
+  timeZone: string;
+  nextOpenAt?: number;
+}
+
 interface MarketsCatalogResponse {
   enabled: boolean;
   provider: string;
@@ -59,6 +65,7 @@ interface MarketsCatalogResponse {
   timeframes: string[];
   symbols: SymbolMeta[];
   quotes: Record<string, QuoteSnapshot>;
+  marketSessions?: Record<string, MarketSession>;
 }
 
 interface CandlesResponse {
@@ -123,15 +130,15 @@ export const headers: Route.HeadersFunction = () => ({
   "X-Robots-Tag": "noindex, nofollow",
 });
 
-/** Format a Unix second timestamp for news marker timeline display. */
-function formatMarkerTime(epochSec: number, locale: "zh" | "en"): string {
+/** Format a market timestamp in Beijing or the selected exchange's time zone. */
+function formatMarketTime(epochSec: number, locale: "zh" | "en", timeZone = "Asia/Shanghai"): string {
   return new Intl.DateTimeFormat(locale === "en" ? "en-US" : "zh-CN", {
-    timeZone: "Asia/Shanghai",
+    timeZone,
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).format(new Date(epochSec * 1000));
 }
 
@@ -156,6 +163,7 @@ export default function UserMarkets() {
   const [candles, setCandles] = useState<MarketCandle[]>(initialCandles.candles ?? []);
   const [markers, setMarkers] = useState<MarketNewsMarker[]>(initialCandles.markers ?? []);
   const [quotes, setQuotes] = useState<Record<string, QuoteSnapshot>>(catalog.quotes ?? {});
+  const [marketSessions, setMarketSessions] = useState(catalog.marketSessions);
   const [loadingWindow, setLoadingWindow] = useState(false);
   const [focusedMarkerTime, setFocusedMarkerTime] = useState<number | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -228,24 +236,31 @@ export default function UserMarkets() {
     }
   }
 
-  // Keep all three cards current even when the socket is subscribed to one chart.
+  const refreshCatalog = catalog.enabled || catalog.marketSessions !== undefined;
+
+  // Keep quotes and regular-session status current while the page is open.
   useEffect(() => {
-    if (!catalog.enabled) {
+    if (!refreshCatalog) {
       return;
     }
+    const controller = new AbortController();
     const timer = window.setInterval(async () => {
       try {
-        const res = await fetch("/api/me/markets");
+        const res = await fetch("/api/me/markets", { signal: controller.signal });
         if (res.ok) {
           const data = (await res.json()) as MarketsCatalogResponse;
           setQuotes((prev) => Object.values(data.quotes).reduce(withMarketQuote, prev));
+          setMarketSessions(data.marketSessions);
         }
       } catch {
-        // Keep the last quoted price and its timestamp during a network outage.
+        // Keep the last available catalog during a network outage.
       }
     }, 60_000);
-    return () => window.clearInterval(timer);
-  }, [catalog.enabled]);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [refreshCatalog]);
 
   // Maintain one persistent same-origin WebSocket with automatic exponential backoff recovery.
   useEffect(() => {
@@ -514,6 +529,8 @@ export default function UserMarkets() {
       <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
         {catalog.symbols.map((meta) => {
           const q = quotes[meta.symbol];
+          const session = marketSessions?.[meta.symbol];
+          const nextOpenAt = session?.nextOpenAt;
           const isSelected = meta.symbol === selectedSymbol;
           const isPositive = (q?.change ?? 0) >= 0;
 
@@ -522,47 +539,74 @@ export default function UserMarkets() {
               key={meta.symbol}
               type="button"
               onClick={() => handleSwitchTarget(meta.symbol, selectedTF)}
-              className={`group flex flex-col justify-between rounded-card border p-4 text-left transition-all ${
+              className={`group flex flex-col rounded-card border p-4 text-left transition-all ${
                 isSelected
                   ? "border-accent bg-raised shadow-[var(--shadow-card-hover)] ring-1 ring-accent/25"
                   : "border-line bg-surface hover:border-line-strong hover:bg-surface-2"
               }`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[14px] font-semibold text-ink">
-                      {isEn ? meta.name : meta.zhName}
-                    </span>
-                    <span className="mono rounded-mark bg-bg-sunk px-1.5 py-0.5 text-[10px] text-ink-3">
-                      {meta.symbol}
-                    </span>
+              <span className="block w-full">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-semibold text-ink">
+                        {isEn ? meta.name : meta.zhName}
+                      </span>
+                      <span className="mono rounded-mark bg-bg-sunk px-1.5 py-0.5 text-[10px] text-ink-3">
+                        {meta.symbol}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-ink-4">{meta.exchange}</p>
                   </div>
-                  <p className="mt-0.5 text-[11px] text-ink-4">{meta.exchange}</p>
-                </div>
-                <span className="rounded-full bg-bg-sunk px-2 py-0.5 text-[10.5px] text-ink-3">
-                  {meta.category}
-                </span>
-              </div>
-
-              <div className="mt-3 flex items-baseline justify-between gap-2">
-                <span className="mono text-[20px] font-semibold tracking-tight text-ink">
-                  {q ? q.price.toFixed(meta.digits) : "—"}
-                </span>
-                {q && q.prevClose > 0 ? (
-                  <span
-                    className={`mono rounded-mark px-1.5 py-0.5 text-[11.5px] font-medium ${
-                      isPositive ? "bg-ok-soft text-ok-ink" : "bg-hot-soft text-hot"
-                    }`}
-                  >
-                    {isPositive ? "+" : ""}
-                    {q.change.toFixed(meta.digits)} ({isPositive ? "+" : ""}
-                    {q.changePct.toFixed(2)}%)
+                  <span className="rounded-full bg-bg-sunk px-2 py-0.5 text-[10.5px] text-ink-3">
+                    {meta.category}
                   </span>
-                ) : !q && (
-                  <span className="text-[11px] text-ink-4">{isEn ? "No quote" : "暂无报价"}</span>
-                )}
-              </div>
+                </div>
+
+                <div className="mt-3 flex items-baseline justify-between gap-2">
+                  <span className="mono text-[20px] font-semibold tracking-tight text-ink">
+                    {q ? q.price.toFixed(meta.digits) : "—"}
+                  </span>
+                  {q && q.prevClose > 0 ? (
+                    <span
+                      className={`mono rounded-mark px-1.5 py-0.5 text-[11.5px] font-medium ${
+                        isPositive ? "bg-ok-soft text-ok-ink" : "bg-hot-soft text-hot"
+                      }`}
+                    >
+                      {isPositive ? "+" : ""}
+                      {q.change.toFixed(meta.digits)} ({isPositive ? "+" : ""}
+                      {q.changePct.toFixed(2)}%)
+                    </span>
+                  ) : !q && (
+                    <span className="text-[11px] text-ink-4">{isEn ? "No quote" : "暂无报价"}</span>
+                  )}
+                </div>
+              </span>
+
+              {session?.closed && (
+                <span
+                  role="status"
+                  className="mt-2.5 flex w-full flex-wrap items-baseline gap-x-2.5 gap-y-0.5 border-t border-line-soft pt-2 text-[11px] text-ink-3"
+                >
+                  <strong className="font-semibold text-ink">
+                    {isEn ? "Regular session closed" : "常规交易时段已休市"}
+                  </strong>
+                  {nextOpenAt ? (
+                    <span className="flex flex-wrap gap-x-2.5 gap-y-0.5">
+                      <span>{isEn ? "Expected reopening" : "预计开盘"}</span>
+                      <span>
+                        {isEn ? "Beijing time" : "北京时间"} {formatMarketTime(nextOpenAt, locale)}
+                      </span>
+                      <span>
+                        {isEn ? "Exchange local time" : "交易所当地时间"}{" "}
+                        {formatMarketTime(nextOpenAt, locale, session.timeZone)}
+                      </span>
+                    </span>
+                  ) : (
+                    <span>{isEn ? "Next opening to be confirmed" : "预计开盘时间待确认"}</span>
+                  )}
+                </span>
+              )}
             </button>
           );
         })}
@@ -583,7 +627,7 @@ export default function UserMarkets() {
             <span className="text-[11.5px] text-ink-4">{activeMeta?.description}</span>
             <span className="text-[11.5px] text-ink-4">
               {sourceName} · {activeStatus}
-              {activeQuote && ` · ${formatMarkerTime(activeQuote.updatedAt, locale)} (UTC+8)`}
+              {activeQuote && ` · ${formatMarketTime(activeQuote.updatedAt, locale)} (UTC+8)`}
             </span>
           </div>
 
@@ -718,7 +762,7 @@ export default function UserMarkets() {
 
                     <div className="flex items-center justify-between gap-2 text-[11.5px] text-ink-4">
                       <span>
-                        {marker.source} · {formatMarkerTime(marker.time, locale)}
+                        {marker.source} · {formatMarketTime(marker.time, locale)}
                       </span>
                       <button
                         type="button"

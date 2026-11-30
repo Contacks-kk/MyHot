@@ -46,6 +46,28 @@ type sourceFetchError struct {
 func (e *sourceFetchError) Error() string { return e.err.Error() }
 func (e *sourceFetchError) Unwrap() error { return e.err }
 
+type sourceHTTPError struct {
+	status  int
+	retryAt time.Time
+}
+
+/** Error describes the response without including source credentials or response content. */
+func (e *sourceHTTPError) Error() string { return fmt.Sprintf("source HTTP status %d", e.status) }
+
+/** sourceHTTPFailure records the retry deadline advertised by a rate-limited feed. */
+func sourceHTTPFailure(response *http.Response) error {
+	failure := &sourceHTTPError{status: response.StatusCode}
+	if response.StatusCode == http.StatusTooManyRequests {
+		retryAfter := strings.TrimSpace(response.Header.Get("Retry-After"))
+		if seconds, err := strconv.ParseInt(retryAfter, 10, 32); err == nil && seconds >= 0 {
+			failure.retryAt = time.Now().Add(time.Duration(seconds) * time.Second)
+		} else {
+			failure.retryAt, _ = http.ParseTime(retryAfter)
+		}
+	}
+	return failure
+}
+
 func rssResponseFailureClass(err error) string {
 	var classified *sourceFetchError
 	if errors.As(err, &classified) {
@@ -299,15 +321,20 @@ func (s *Service) DueSourceIDs(ctx context.Context) ([]string, error) {
 	return s.Repository.DueSourceIDs(ctx)
 }
 
+/** HasPendingColdStart reports whether a completed fetch needs to wake the personal scanner. */
+func (s *Service) HasPendingColdStart(ctx context.Context, sourceID string) (bool, error) {
+	return s.Repository.HasPendingColdStart(ctx, sourceID)
+}
+
 func (s *Service) CollectSource(ctx context.Context, id string) error {
-	_, err := s.CollectSourceJob(ctx, id, false, 0)
+	_, err := s.CollectSourceJob(ctx, id, false, 0, 0)
 	return err
 }
 
 // CollectSourceNow bypasses the enabled and due-time gates for an administrator's
 // explicit fetch. It still uses the same per-source advisory lock and run record.
 func (s *Service) CollectSourceNow(ctx context.Context, id string) error {
-	_, err := s.CollectSourceJob(ctx, id, true, 0)
+	_, err := s.CollectSourceJob(ctx, id, true, 0, 0)
 	return err
 }
 
@@ -331,15 +358,15 @@ func firstImportBackfillReason(src source, published *time.Time, now time.Time, 
 }
 
 /** CollectSourceJob reports real RSS or web-list success and records who triggered it. */
-func (s *Service) CollectSourceJob(ctx context.Context, id string, force bool, userID int64) (bool, error) {
+func (s *Service) CollectSourceJob(ctx context.Context, id string, force bool, userID, jobID int64) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 11*time.Minute)
 	defer cancel()
-	run, sourceFound, err := s.Repository.BeginSourceRun(ctx, id, force)
+	run, sourceFound, err := s.Repository.BeginSourceRun(ctx, id, force, jobID)
 	if err != nil || !sourceFound {
 		return false, err
 	}
 	defer s.Repository.ReleaseSource(run)
-	if run.Reused {
+	if run.Skip {
 		return false, nil
 	}
 	src := run.Source
@@ -495,7 +522,16 @@ func (s *Service) CollectSourceJob(ctx context.Context, id string, force bool, u
 		if errors.Is(fetchErr, errUnsupported) {
 			message = "source adapter is unsupported by Go collector; configure RSS, CSS/Markdown list or ordinary JSON"
 		}
-		if err := s.Repository.FinishFailure(finishCtx, run, found, created, message); err != nil {
+		var retryAt *time.Time
+		if force && failureStage == "source_fetch" {
+			deadline := time.Now().Add(manualFailureCooldown)
+			var responseError *sourceHTTPError
+			if errors.As(fetchErr, &responseError) && responseError.retryAt.After(deadline) {
+				deadline = responseError.retryAt
+			}
+			retryAt = &deadline
+		}
+		if err := s.Repository.FinishFailure(finishCtx, run, found, created, message, retryAt); err != nil {
 			return false, err
 		}
 		log.Printf("source collection failed source_id=%q source_kind=%q stage=%s class=%s", src.ID, src.Kind, failureStage, failureClass)
@@ -856,7 +892,7 @@ func (s *Service) fetchURLWithFinalURL(ctx context.Context, raw, method string, 
 		finalURL = res.Request.URL.String()
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, finalURL, fmt.Errorf("source HTTP status %d", res.StatusCode)
+		return nil, finalURL, sourceHTTPFailure(res)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8*1024*1024+1))
 	if err != nil {
@@ -971,7 +1007,7 @@ func (s *Service) fetchRSSResponse(ctx context.Context, raw string, headers sett
 		return nil, res.Header, res.StatusCode, finalAddress, nil
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, nil, res.StatusCode, finalAddress, fmt.Errorf("source HTTP status %d", res.StatusCode)
+		return nil, nil, res.StatusCode, finalAddress, sourceHTTPFailure(res)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8*1024*1024+1))
 	if err != nil {

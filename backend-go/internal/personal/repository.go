@@ -261,6 +261,22 @@ type recommendationCandidate struct {
 	SourceID    string
 }
 
+// RecommendationReadError identifies the stage that failed while reading recommendations.
+type RecommendationReadError struct {
+	Stage string
+	cause error
+}
+
+/** Error describes the recommendation read failure. */
+func (e *RecommendationReadError) Error() string {
+	return fmt.Sprintf("recommendations %s: %v", e.Stage, e.cause)
+}
+
+/** Unwrap exposes the underlying read error to internal callers. */
+func (e *RecommendationReadError) Unwrap() error {
+	return e.cause
+}
+
 const recommendationCandidatesSQL = `WITH followed_tags AS (
 		SELECT DISTINCT target.id,target.name FROM user_interests u
 		CROSS JOIN LATERAL unnest(coalesce(u.entity_ids,'{}'::text[]) || coalesce(u.label_ids,'{}'::text[])) followed(id)
@@ -333,17 +349,30 @@ func (r *Repository) RecommendedArticles(ctx context.Context, userID int64, feed
 		// The same ranking orders these hydrated cards the same way as the candidate scan.
 		query, args := recommendationQuery(tx, userID, feeds, recommendationCardSQL, ids)
 		if err := tx.Raw(query, args...).Scan(&items).Error; err != nil {
-			return err
+			return &RecommendationReadError{
+				Stage: "load_cards",
+				cause: err,
+			}
 		}
 		for i := range items {
 			item := &items[i]
 			if err := json.Unmarshal([]byte(item.MatchedTagsRaw), &item.MatchedTags); err != nil {
-				return err
+				return &RecommendationReadError{
+					Stage: "decode_tags",
+					cause: err,
+				}
 			}
 			item.SourceName = sourcenaming.LegacyDisplayName(item.SourceKind, item.SourceName, item.SourceID, item.URL)
 		}
 		return nil
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	var readErr *RecommendationReadError
+	if err != nil && !errors.As(err, &readErr) {
+		err = &RecommendationReadError{
+			Stage: "transaction",
+			cause: err,
+		}
+	}
 	return items, hasMore, err
 }
 
@@ -353,7 +382,10 @@ func recommendationPageIDs(tx *gorm.DB, userID int64, feeds []string, page int) 
 	query, args := recommendationQuery(tx, userID, feeds,
 		"SELECT c.id AS article_id,c.identity_key,c.fingerprint,c.url,c.source_id", nil)
 	if err := tx.Exec("DECLARE recommendation_candidates NO SCROLL CURSOR FOR "+query, args...).Error; err != nil {
-		return nil, false, err
+		return nil, false, &RecommendationReadError{
+			Stage: "declare_cursor",
+			cause: err,
+		}
 	}
 
 	sources := make(map[string]int)
@@ -366,7 +398,10 @@ func recommendationPageIDs(tx *gorm.DB, userID int64, feeds []string, page int) 
 	for {
 		var batch []recommendationCandidate
 		if err := tx.Raw(fetch).Scan(&batch).Error; err != nil {
-			return nil, false, err
+			return nil, false, &RecommendationReadError{
+				Stage: "fetch_candidates",
+				cause: err,
+			}
 		}
 		for _, candidate := range batch {
 			normalized, valid := materials.NormalizeURL(candidate.URL)

@@ -20,6 +20,11 @@ const RecommendationArticleWindow = `a.discovered_at >= now()-interval '14 days'
 	(NOT a.backfill OR (a.backfill_reason='first-import' AND
 		a.published_at BETWEEN now()-interval '7 days' AND now()))`
 
+// ColdStartArticleWindow accepts current material and recent, reliably dated first imports.
+const ColdStartArticleWindow = `ad.discovered_at BETWEEN now()-interval '48 hours' AND now()
+	AND coalesce(a.published_at,a.discovered_at) BETWEEN now()-interval '48 hours' AND now()
+	AND (NOT a.backfill OR (a.backfill_reason='first-import' AND a.published_at IS NOT NULL))`
+
 /** ReuseWindow caps the subscription window when a platform limit is configured. */
 func ReuseWindow(requested, limit int) int {
 	if limit > 0 {
@@ -67,8 +72,8 @@ func Recompute(tx *gorm.DB, sourceID string, policy config.SourceSchedule) error
 			}
 			return tx.Exec(`UPDATE sources SET enabled=true,interval_minutes=?,reuse_window_minutes=?,
 				health=CASE WHEN health='paused' THEN 'unknown' ELSE health END,
-				next_fetch_at=greatest(now(),last_ok_at + (? * interval '1 minute')),updated_at=now()
-				WHERE id=?`, interval, window, interval, sourceID).Error
+				next_fetch_at=CASE WHEN enabled THEN coalesce(next_fetch_at,now()) ELSE now() END,updated_at=now()
+				WHERE id=?`, interval, window, sourceID).Error
 		}
 		return tx.Exec(`UPDATE sources SET enabled=false,health='paused',next_fetch_at=NULL,updated_at=now() WHERE id=?`, sourceID).Error
 	}
@@ -77,21 +82,16 @@ func Recompute(tx *gorm.DB, sourceID string, policy config.SourceSchedule) error
 		return tx.Exec(`UPDATE sources SET enabled=true,interval_minutes=?,reuse_window_minutes=?,next_fetch_at=now(),updated_at=now() WHERE id=?`,
 			max(requested, window), window, sourceID).Error
 	}
-	interval := max(requested, policy.AutoMinInterval, ReuseWindow(window, policy.AutoReuseWindow))
-	if current.Enabled && current.IntervalMinutes == interval {
-		if current.ReuseWindowMinutes == window {
-			return nil
-		}
-		return tx.Exec(`UPDATE sources SET reuse_window_minutes=?,updated_at=now() WHERE id=?`, window, sourceID).Error
+	interval := max(requested, policy.AutoMinInterval)
+	if current.Enabled && current.IntervalMinutes == interval && current.ReuseWindowMinutes == window {
+		return nil
 	}
 
-	// Reactivated sources become due once the platform's automatic minimum has elapsed.
+	// Preserve the current deadline when an active source's interval changes.
 	return tx.Exec(`UPDATE sources SET enabled=true,interval_minutes=?,reuse_window_minutes=?,
 		health=CASE WHEN health='paused' THEN 'unknown' ELSE health END,
-		next_fetch_at=greatest(now(),
-			CASE WHEN enabled THEN last_ok_at + (? * interval '1 minute') END,
-			last_ok_at + (? * interval '1 minute')),
-		updated_at=now() WHERE id=?`, interval, window, interval, policy.AutoMinInterval, sourceID).Error
+		next_fetch_at=CASE WHEN enabled THEN coalesce(next_fetch_at,now()) ELSE now() END,
+		updated_at=now() WHERE id=?`, interval, window, sourceID).Error
 }
 
 /** Reconcile updates active RSS and web-list plans that differ from the worker's policy. */
@@ -101,9 +101,9 @@ func Reconcile(ctx context.Context, db *gorm.DB, policy config.SourceSchedule) e
 		JOIN (SELECT source_id,min(interval_minutes) AS requested,min(reuse_window_minutes) AS reuse
 			FROM user_source_subscriptions WHERE enabled GROUP BY source_id) u ON u.source_id=s.id
 		WHERE s.kind IN ('rss','web_list') AND s.enabled AND (
-			s.interval_minutes <> greatest(u.requested,?,least(u.reuse,nullif(?,0)))
+			s.interval_minutes <> greatest(u.requested,?)
 			OR s.reuse_window_minutes <> u.reuse
-		) ORDER BY s.id`, policy.AutoMinInterval, policy.AutoReuseWindow).Scan(&ids).Error
+		) ORDER BY s.id`, policy.AutoMinInterval).Scan(&ids).Error
 	if err != nil {
 		return err
 	}
@@ -137,16 +137,6 @@ func Reconcile(ctx context.Context, db *gorm.DB, policy config.SourceSchedule) e
 		if err != nil {
 			return err
 		}
-	}
-	if policy.AutoMinInterval > 0 {
-		// A new floor can also affect an earlier due time without changing the period.
-		return db.WithContext(ctx).Exec(`UPDATE sources s SET
-			next_fetch_at=s.last_ok_at + (? * interval '1 minute'),updated_at=now()
-			WHERE s.kind IN ('rss','web_list') AND s.enabled
-			AND EXISTS (SELECT 1 FROM user_source_subscriptions u WHERE u.source_id=s.id AND u.enabled)
-			AND s.last_ok_at + (? * interval '1 minute') > now()
-			AND (s.next_fetch_at IS NULL OR s.next_fetch_at < s.last_ok_at + (? * interval '1 minute'))`,
-			policy.AutoMinInterval, policy.AutoMinInterval, policy.AutoMinInterval).Error
 	}
 	return nil
 }

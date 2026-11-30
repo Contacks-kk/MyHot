@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -162,7 +164,10 @@ func (p *TwelveDataProvider) Stream(ctx context.Context, symbols []string, out c
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 			return errTwelveSubscriptionsDenied
 		}
-		return fmt.Errorf("twelvedata dial failed (%T)", err)
+		if resp != nil {
+			return fmt.Errorf("twelvedata WebSocket handshake failed: HTTP %d", resp.StatusCode)
+		}
+		return fmt.Errorf("twelvedata WebSocket dial failed: %s", twelveStreamFailure(err))
 	}
 	defer conn.CloseNow()
 
@@ -178,7 +183,7 @@ func (p *TwelveDataProvider) Stream(ctx context.Context, symbols []string, out c
 
 	// send subscription message
 	if err := wsjson.Write(writeCtx, conn, subMsg); err != nil {
-		return fmt.Errorf("twelvedata subscription write failed (%T)", err)
+		return fmt.Errorf("twelvedata subscription write failed: %s", twelveStreamFailure(err))
 	}
 
 	// Send periodic heartbeat frames to keep WebSocket connections healthy through intermediaries.
@@ -199,8 +204,12 @@ func (p *TwelveDataProvider) Stream(ctx context.Context, symbols []string, out c
 				return
 			case <-ticker.C:
 				hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = wsjson.Write(hbCtx, conn, map[string]string{"action": "heartbeat"})
+				err := wsjson.Write(hbCtx, conn, map[string]string{"action": "heartbeat"})
 				cancel()
+				if err != nil && ctx.Err() == nil {
+					p.logger.Warn("twelvedata heartbeat write failed", "cause", twelveStreamFailure(err))
+					return
+				}
 			}
 		}
 	}()
@@ -222,7 +231,7 @@ func (p *TwelveDataProvider) Stream(ctx context.Context, symbols []string, out c
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("twelvedata price stream read failed (%T)", err)
+			return fmt.Errorf("twelvedata price stream read failed: %s", twelveStreamFailure(err))
 		}
 
 		if event.Event == "subscribe-status" {
@@ -252,6 +261,35 @@ func (p *TwelveDataProvider) Stream(ctx context.Context, symbols []string, out c
 			return nil
 		}
 	}
+}
+
+/** twelveStreamFailure distinguishes disconnect causes without logging URLs, credentials, or peer payloads. */
+func twelveStreamFailure(err error) string {
+	if code := websocket.CloseStatus(err); code != -1 {
+		return fmt.Sprintf("peer_close_code=%d", code)
+	}
+
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var networkErr net.Error
+	switch {
+	case errors.As(err, &syntaxErr):
+		return "invalid_json"
+	case errors.As(err, &typeErr):
+		return "unexpected_json_field_type"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkErr) && networkErr.Timeout():
+		return "timeout"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "eof_without_close_frame"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection_reset"
+	case errors.Is(err, net.ErrClosed):
+		return "connection_closed"
+	}
+	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(err) {
+		err = cause
+	}
+	return fmt.Sprintf("error_type=%T", err)
 }
 
 type twelveSubscription struct {

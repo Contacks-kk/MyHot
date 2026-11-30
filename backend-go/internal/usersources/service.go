@@ -38,6 +38,7 @@ type Service struct {
 	materials        MaterialWriter
 	enqueue          func(context.Context, string, string, int64) (int64, error)
 	enqueueInitial   func(context.Context, string) error
+	enqueuePersonal  func(context.Context) error
 	collectEnabled   bool
 	schedule         config.SourceSchedule
 	imageProxySecret string
@@ -71,16 +72,53 @@ func (s *Service) SetInitialEnqueuer(enqueue func(context.Context, string) error
 	s.enqueueInitial = enqueue
 }
 
-/** enqueueNewSource accelerates the first collection, with the normal scan as recovery. */
-func (s *Service) enqueueNewSource(ctx context.Context, sourceID string) {
-	if sourceID == "" || !s.collectEnabled || s.enqueueInitial == nil {
+/** SetPersonalScanEnqueuer connects first follows to the existing personal scanner. */
+func (s *Service) SetPersonalScanEnqueuer(enqueue func(context.Context) error) {
+	s.enqueuePersonal = enqueue
+}
+
+/** prepareFirstHot wakes the scanner or joins a shared check after the subscription commits. */
+func (s *Service) prepareFirstHot(ctx context.Context, userID int64, sub Subscription) {
+	if !sub.Enabled || (sub.Kind != "rss" && sub.Kind != "web_list") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	if err := s.enqueueInitial(ctx, sourceID); err != nil {
-		log.Printf("initial source collection deferred to scan source_id=%q: %v", sourceID, err)
+	if err := s.enqueueFirstHot(ctx, userID, sub); err != nil {
+		log.Printf("first source content deferred to scan source_id=%q: %v", sub.SourceID, err)
 	}
+}
+
+/** enqueueFirstHot prefers eligible stored articles and avoids duplicating an in-flight check. */
+func (s *Service) enqueueFirstHot(ctx context.Context, userID int64, sub Subscription) error {
+	var hasArticles, fetching, due bool
+	err := s.db.WithContext(ctx).Raw(`SELECT
+		EXISTS(SELECT 1 FROM article_discoveries ad JOIN articles a ON a.id=ad.article_id
+			WHERE ad.source_id=s.id AND `+sourceschedule.ColdStartArticleWindow+`
+			AND NOT EXISTS(SELECT 1 FROM user_article_results r WHERE r.user_id=? AND r.article_id=a.id)),
+		EXISTS(SELECT 1 FROM river_job WHERE kind='myhot_collect_source' AND args @> jsonb_build_object('sourceId',s.id)
+			AND state IN ('available','pending','running','retryable','scheduled')),
+		s.next_fetch_at IS NULL OR s.next_fetch_at<=now()
+		FROM sources s WHERE s.id=?`, userID, sub.SourceID).Row().Scan(&hasArticles, &fetching, &due)
+	if err != nil {
+		return err
+	}
+	if hasArticles {
+		if s.enqueuePersonal != nil {
+			return s.enqueuePersonal(ctx)
+		}
+		return nil
+	}
+	if !s.collectEnabled || fetching {
+		return nil
+	}
+	if due && s.enqueueInitial != nil {
+		return s.enqueueInitial(ctx, sub.SourceID)
+	}
+	if s.enqueue != nil {
+		_, err = s.enqueue(ctx, sub.SourceID, sub.Kind, userID)
+	}
+	return err
 }
 
 /** SetCollectorEnabled updates collector enabled status flag. */
@@ -113,6 +151,7 @@ type Subscription struct {
 	ItemSelector                string          `json:"itemSelector,omitempty"`
 	TitleSelector               string          `json:"titleSelector,omitempty"`
 	Enabled                     bool            `json:"enabled"`
+	ColdStartPending            bool            `json:"coldStartPending"`
 	FilterMode                  string          `json:"filterMode"`
 	IntervalMinutes             int             `json:"intervalMinutes"`
 	ReuseWindowMinutes          int             `json:"reuseWindowMinutes"`
@@ -238,7 +277,8 @@ const subscriptionSelect = `SELECT sub.id,sub.source_id,src.kind,sub.name,sub.na
 	src.icon_url,
 	coalesce(src.config->>'itemSelector','') AS item_selector,
 	coalesce(src.config->>'titleSelector','') AS title_selector,
-	sub.enabled,sub.filter_mode,sub.interval_minutes,sub.reuse_window_minutes,
+	sub.enabled,sub.cold_start_pending AND sub.activated_at>now()-interval '48 hours' AS cold_start_pending,
+	sub.filter_mode,sub.interval_minutes,sub.reuse_window_minutes,
 	CASE WHEN src.kind IN ('rss','web_list') THEN src.interval_minutes
 	     ELSE greatest(src.interval_minutes,src.reuse_window_minutes) END AS effective_interval_minutes,
 	CASE WHEN src.kind IN ('rss','web_list') THEN least(src.reuse_window_minutes,nullif(?,0))
@@ -250,7 +290,7 @@ const subscriptionSelect = `SELECT sub.id,sub.source_id,src.kind,sub.name,sub.na
 /** List retrieves all source subscriptions for a given user. */
 func (s *Service) List(ctx context.Context, userID int64) ([]Subscription, error) {
 	var rows []Subscription
-	err := s.db.WithContext(ctx).Raw(subscriptionSelect+` WHERE sub.user_id=? ORDER BY sub.created_at DESC,sub.id`, s.schedule.AutoReuseWindow, userID).Scan(&rows).Error
+	err := s.db.WithContext(ctx).Raw(subscriptionSelect+` WHERE sub.user_id=? ORDER BY sub.created_at DESC,sub.id`, s.schedule.ManualReuseWindow, userID).Scan(&rows).Error
 	if rows == nil {
 		rows = []Subscription{}
 	}
@@ -505,7 +545,7 @@ func (s *Service) recommendPopular(ctx context.Context, userID int64, excludeIDs
 /** Get retrieves a single source subscription by ID for a given user. */
 func (s *Service) Get(ctx context.Context, userID, id int64) (Subscription, error) {
 	var row Subscription
-	err := s.db.WithContext(ctx).Raw(subscriptionSelect+` WHERE sub.user_id=? AND sub.id=?`, s.schedule.AutoReuseWindow, userID, id).Scan(&row).Error
+	err := s.db.WithContext(ctx).Raw(subscriptionSelect+` WHERE sub.user_id=? AND sub.id=?`, s.schedule.ManualReuseWindow, userID, id).Scan(&row).Error
 	if err != nil {
 		return Subscription{}, err
 	}
@@ -723,6 +763,7 @@ func (s *Service) SubscribeExisting(ctx context.Context, userID int64, input Sub
 	}
 
 	var id int64
+	var existing bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Serialize default-name reads with the worker publishing a new shared name.
 		defaultName, err := sharedDisplayName(tx, sourceID)
@@ -731,6 +772,9 @@ func (s *Service) SubscribeExisting(ctx context.Context, userID int64, input Sub
 		}
 
 		if err != nil {
+			return err
+		}
+		if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM user_source_subscriptions WHERE user_id=? AND source_id=?)`, userID, sourceID).Row().Scan(&existing); err != nil {
 			return err
 		}
 
@@ -750,7 +794,7 @@ func (s *Service) SubscribeExisting(ctx context.Context, userID int64, input Sub
 
 		// 插入或更新用户订阅
 		if err := tx.Raw(`INSERT INTO user_source_subscriptions AS sub(user_id, source_id, name, name_inherited, filter_mode, interval_minutes, reuse_window_minutes, cold_start_pending)
-			VALUES(?, ?, ?, ?, ?, ?, ?, false)
+			VALUES(?, ?, ?, ?, ?, ?, ?, true)
 			ON CONFLICT(user_id, source_id)
 			DO UPDATE SET name = CASE WHEN excluded.name_inherited AND NOT sub.name_inherited THEN sub.name ELSE excluded.name END,
 			name_inherited = sub.name_inherited AND excluded.name_inherited, filter_mode = excluded.filter_mode,
@@ -767,7 +811,11 @@ func (s *Service) SubscribeExisting(ctx context.Context, userID int64, input Sub
 		return Subscription{}, err
 	}
 
-	return s.Get(ctx, userID, id)
+	result, err := s.Get(ctx, userID, id)
+	if err == nil && !existing {
+		s.prepareFirstHot(ctx, userID, result)
+	}
+	return result, err
 }
 
 /** Create registers a new user source subscription. */
@@ -779,15 +827,11 @@ func (s *Service) Create(ctx context.Context, userID int64, input Input) (Subscr
 	}
 
 	var id int64
-	var newSource string
 	var updatedExisting bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		sourceID, created, err := resolveSource(tx, input, userID)
+		sourceID, _, err := resolveSource(tx, input, userID)
 		if err != nil {
 			return err
-		}
-		if created {
-			newSource = sourceID
 		}
 		if err := sourceschedule.Lock(tx, sourceID); err != nil {
 			return err
@@ -815,9 +859,11 @@ func (s *Service) Create(ctx context.Context, userID int64, input Input) (Subscr
 		return Subscription{}, err
 	}
 
-	s.enqueueNewSource(ctx, newSource)
 	result, err := s.Get(ctx, userID, id)
 	result.UpdatedExisting = updatedExisting
+	if err == nil && !updatedExisting {
+		s.prepareFirstHot(ctx, userID, result)
+	}
 	return result, err
 }
 
@@ -848,7 +894,7 @@ func (s *Service) Update(ctx context.Context, userID, id int64, input Input) (Su
 		return Subscription{}, err
 	}
 
-	var createdSource string
+	var sourceChanged bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var oldSource string
 		if err := tx.Raw(`SELECT source_id FROM user_source_subscriptions WHERE user_id=? AND id=?`, userID, id).Row().Scan(&oldSource); errors.Is(err, sql.ErrNoRows) {
@@ -857,13 +903,11 @@ func (s *Service) Update(ctx context.Context, userID, id int64, input Input) (Su
 			return err
 		}
 
-		newSource, created, err := resolveSource(tx, input, userID)
+		newSource, _, err := resolveSource(tx, input, userID)
 		if err != nil {
 			return err
 		}
-		if created {
-			createdSource = newSource
-		}
+		sourceChanged = oldSource != newSource
 
 		// Lock both plans in the same order when concurrent edits move between them.
 		if err := sourceschedule.Lock(tx, min(oldSource, newSource)); err != nil {
@@ -914,7 +958,10 @@ func (s *Service) Update(ctx context.Context, userID, id int64, input Input) (Su
 			}
 		}
 
-		if err := tx.Exec(`UPDATE user_source_subscriptions SET source_id=?,name=?,name_inherited=?,filter_mode=?,enabled=?,interval_minutes=?,reuse_window_minutes=?,cold_start_pending=CASE WHEN source_id<>? THEN true ELSE cold_start_pending END,activated_at=CASE WHEN enabled<>? OR source_id<>? THEN now() ELSE activated_at END,updated_at=now() WHERE user_id=? AND id=?`, newSource, name, inherited, filterMode, enabled, input.IntervalMinutes, input.ReuseWindowMinutes, newSource, enabled, newSource, userID, id).Error; err != nil {
+		if err := tx.Exec(`UPDATE user_source_subscriptions SET source_id=?,name=?,name_inherited=?,filter_mode=?,enabled=?,interval_minutes=?,reuse_window_minutes=?,
+			cold_start_pending=CASE WHEN NOT ? THEN false WHEN source_id<>? THEN true ELSE cold_start_pending END,
+			activated_at=CASE WHEN enabled<>? OR source_id<>? THEN now() ELSE activated_at END,updated_at=now() WHERE user_id=? AND id=?`,
+			newSource, name, inherited, filterMode, enabled, input.IntervalMinutes, input.ReuseWindowMinutes, enabled, newSource, enabled, newSource, userID, id).Error; err != nil {
 			return err
 		}
 
@@ -932,8 +979,11 @@ func (s *Service) Update(ctx context.Context, userID, id int64, input Input) (Su
 		return Subscription{}, err
 	}
 
-	s.enqueueNewSource(ctx, createdSource)
-	return s.Get(ctx, userID, id)
+	result, err := s.Get(ctx, userID, id)
+	if err == nil && sourceChanged {
+		s.prepareFirstHot(ctx, userID, result)
+	}
+	return result, err
 }
 
 /** SetEnabled pauses or resumes a source subscription. */
@@ -943,7 +993,9 @@ func (s *Service) SetEnabled(ctx context.Context, userID, id int64, enabled bool
 		if err != nil {
 			return err
 		}
-		result := tx.Exec(`UPDATE user_source_subscriptions SET enabled=?,activated_at=CASE WHEN ? AND NOT enabled THEN now() ELSE activated_at END,updated_at=now() WHERE user_id=? AND id=? AND source_id=?`, enabled, enabled, userID, id, sourceID)
+		result := tx.Exec(`UPDATE user_source_subscriptions SET enabled=?,cold_start_pending=? AND cold_start_pending,
+			activated_at=CASE WHEN ? AND NOT enabled THEN now() ELSE activated_at END,updated_at=now()
+			WHERE user_id=? AND id=? AND source_id=?`, enabled, enabled, enabled, userID, id, sourceID)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -1062,16 +1114,30 @@ func (s *Service) FetchStatus(ctx context.Context, userID, id, jobID int64) (Fet
 		Error      *string    `gorm:"column:error"`
 		Detail     []byte     `gorm:"column:detail"`
 	}
-	_ = s.db.WithContext(ctx).Raw(`SELECT started_at,finished_at,status,found_count,new_count,error,detail FROM fetch_runs WHERE source_id=? AND started_at >= (SELECT created_at FROM river_job WHERE id=?) ORDER BY id DESC LIMIT 1`, sourceID, jobID).Scan(&result).Error
+	if state == "completed" || out.Status == "failed" {
+		err := s.db.WithContext(ctx).Raw(`SELECT started_at,finished_at,status,found_count,new_count,error,detail
+			FROM fetch_runs WHERE source_id=? AND finished_at IS NOT NULL AND
+			(river_job_id=? OR (river_job_id IS NULL AND started_at >= (SELECT created_at FROM river_job WHERE id=?)))
+			ORDER BY (river_job_id IS NOT NULL) DESC,id DESC LIMIT 1`, sourceID, jobID, jobID).Scan(&result).Error
+		if err != nil {
+			return FetchResult{}, err
+		}
+	}
 
 	out.CheckedAt, out.FoundCount, out.NewCount = result.FinishedAt, result.Found, result.New
 	if result.Error != nil {
 		out.Error = *result.Error
 	}
 
-	var detail map[string]any
-	if json.Unmarshal(result.Detail, &detail) == nil && detail["state"] == "reused" {
+	var detail struct {
+		State     string     `json:"state"`
+		CheckedAt *time.Time `json:"checkedAt"`
+	}
+	if json.Unmarshal(result.Detail, &detail) == nil && detail.State == "reused" {
 		out.Status = "reused"
+		if detail.CheckedAt != nil {
+			out.CheckedAt = detail.CheckedAt
+		}
 	}
 
 	if state == "completed" && result.Status == "failed" {

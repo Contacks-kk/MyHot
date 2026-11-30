@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"aihot/backend-go/internal/config"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -109,6 +110,33 @@ func TestServerFailureLogsKeepRequestContextAndDropSecrets(t *testing.T) {
 		if strings.Contains(output.String(), secret) {
 			t.Fatalf("error log contains request secret %q: %s", secret, output.String())
 		}
+	}
+}
+
+/** TestRecommendationFailureLogsSQLState verifies that database diagnostics discard raw error details. */
+func TestRecommendationFailureLogsSQLState(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	handler := logServerFailures(logger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recordRecommendationFailure(w, r, 2, 150*time.Millisecond, &pgconn.PgError{
+			Code:    "57014",
+			Message: "private database detail",
+		})
+		writeError(w, http.StatusInternalServerError, "获取推荐文章失败")
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/api/me/recommended-articles", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	var record map[string]any
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record["sqlstate"] != "57014" || record["page"] != float64(2) || record["elapsed_ms"] != float64(150) {
+		t.Fatalf("missing recommendation diagnostics: %#v", record)
+	}
+	if response.Code != http.StatusInternalServerError || strings.Contains(output.String()+response.Body.String(), "private database detail") {
+		t.Fatalf("unexpected status or private database details in diagnostics: %d", response.Code)
 	}
 }
 
