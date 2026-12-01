@@ -5,19 +5,8 @@ import type { Route } from "./+types/user-recommendations";
 import { userApiGet, userApiMe } from "../lib/user-api.server";
 import { useLocalePreference } from "../lib/local-state";
 import { getDict } from "../lib/i18n";
-import {
-  IconClose,
-  IconDoc,
-  IconFlame,
-  IconGrid,
-  IconHeart,
-  IconHistory,
-  IconPlug,
-  IconRss,
-  IconSparkles,
-  IconTrendUp,
-} from "../components/icons";
-import { ThemeSwitch } from "../components/shell/ThemeSwitch";
+import { IconGrid } from "../components/icons";
+import { MobileNavDrawer } from "../components/shell/MobileNavDrawer";
 import { SourceAvatar } from "../components/ui/SourceAvatar";
 
 export const handle: Screen = { tab: "recommendations", name: "为你推荐" };
@@ -91,24 +80,6 @@ export default function UserRecommendations() {
   useEffect(() => {
     setItems(initialItems);
   }, [initialItems]);
-
-  // Handle escape key to close navigation drawer
-  useEffect(() => {
-    if (!drawerOpen) {
-      return;
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setDrawerOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [drawerOpen]);
 
   // Clear toast after 4 seconds
   useEffect(() => {
@@ -223,156 +194,13 @@ export default function UserRecommendations() {
         </h1>
       </div>
 
-      {/* 移动端侧滑抽屉柜 */}
-      <div
-        className={`fixed inset-0 z-50 transition-opacity duration-300 lg:hidden ${
-          drawerOpen ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
-        }`}
-        aria-hidden={!drawerOpen}
-      >
-        <div
-          className="absolute inset-0 bg-black/40 backdrop-blur-[2px]"
-          onClick={() => {
-            setDrawerOpen(false);
-          }}
-        />
-
-        <aside
-          className={`absolute inset-y-0 left-0 flex w-[280px] max-w-[82vw] flex-col border-r border-line bg-surface shadow-2xl transition-transform duration-300 ease-out ${
-            drawerOpen ? "translate-x-0" : "-translate-x-full"
-          }`}
-        >
-          <div className="flex h-14 items-center justify-between border-b border-line px-4">
-            <div className="flex items-center gap-2">
-              <IconGrid size={16} className="text-accent" />
-              <span className="text-[14px] font-semibold text-ink">{isEn ? "Menu" : "功能导航"}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setDrawerOpen(false);
-              }}
-              aria-label={isEn ? "Close menu" : "关闭菜单"}
-              className="flex size-8 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-            >
-              <IconClose size={17} />
-            </button>
-          </div>
-
-          <nav aria-label={isEn ? "Sidebar navigation" : "侧边栏导航"} className="flex-1 overflow-y-auto p-3">
-            <div className="px-2 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wider text-ink-4">
-              {dict.nav.workspace}
-            </div>
-            <div className="flex flex-col gap-1">
-              <Link
-                to="/hot"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconFlame size={17} />
-                </span>
-                <span>{dict.nav.hot}</span>
-              </Link>
-              <Link
-                to="/recommendations"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control bg-bg-sunk px-2.5 text-[13.5px] font-semibold text-accent transition-colors"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconSparkles size={17} />
-                </span>
-                <span>{isEn ? "Recommended" : "为你推荐"}</span>
-              </Link>
-              <Link
-                to="/interests"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconGrid size={17} />
-                </span>
-                <span>{dict.nav.interests}</span>
-              </Link>
-              <Link
-                to="/daily"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconDoc size={17} />
-                </span>
-                <span>{dict.nav.daily}</span>
-              </Link>
-              <Link
-                to="/model"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconPlug size={17} />
-                </span>
-                <span>{dict.nav.model}</span>
-              </Link>
-              <Link
-                to="/sources"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconRss size={17} />
-                </span>
-                <span>{dict.nav.sources}</span>
-              </Link>
-              <Link
-                to="/markets"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconTrendUp size={17} />
-                </span>
-                <span>{dict.nav.markets}</span>
-              </Link>
-            </div>
-
-            <div className="mt-4 border-t border-line/60 px-2 pb-1.5 pt-3 text-[11px] font-semibold uppercase tracking-wider text-ink-4">
-              {dict.nav.historyAndAbout}
-            </div>
-            <div className="flex flex-col gap-1">
-              <Link
-                to="/history"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconHistory size={17} />
-                </span>
-                <span>{dict.nav.history}</span>
-              </Link>
-              <Link
-                to="/about"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconHeart size={17} />
-                </span>
-                <span>{dict.nav.about}</span>
-              </Link>
-            </div>
-          </nav>
-
-          <div className="border-t border-line bg-surface/60 px-4 py-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-[13px] font-medium text-ink-3">
-                {isEn ? "Theme Appearance" : "外观主题"}
-              </span>
-              <ThemeSwitch className="w-[112px]" />
-            </div>
-          </div>
-        </aside>
-      </div>
+      <MobileNavDrawer
+        open={drawerOpen}
+        onClose={() => {
+          setDrawerOpen(false);
+        }}
+        locale={locale}
+      />
 
       {/* Loading indicator bar */}
       <div className="h-0.5 w-full overflow-hidden my-2">

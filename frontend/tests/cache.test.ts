@@ -206,6 +206,7 @@ test("unified hotspots carry today's funnel, date controls, and the requested de
   const sidebar = $('nav[aria-label="主导航"]');
   assert.deepEqual(sidebar.find("a").slice(0, 6).map((_, element) => $(element).text().trim()).get(), ["个人热点榜单", "为你推荐", "我的日报", "信源", "标签", "模型配置"]);
   assert.deepEqual($('nav[aria-label="底部导航"] a').map((_, element) => $(element).text().trim()).get(), ["个人热点榜单", "为你推荐", "我的日报", "设置"]);
+  assert.deepEqual($('nav[aria-label="快捷导航抽屉"] a').map((_, element) => $(element).text().trim()).get(), ["信源", "标签", "经济行情", "模型配置", "历史归档", "关于 MyHOT"]);
   assert.equal(sidebar.find("button").length, 0);
   assert.equal($('aside[aria-label="问候与天气"]').length, 0);
   assert.equal($('nav[aria-label="内容模式切换"]').length, 0);

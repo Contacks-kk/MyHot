@@ -12,19 +12,8 @@ import {
   type MarketCandle,
   type MarketNewsMarker,
 } from "../features/market/KlineChart";
-import { ThemeSwitch } from "../components/shell/ThemeSwitch";
-import {
-  IconClose,
-  IconDoc,
-  IconFlame,
-  IconGrid,
-  IconHeart,
-  IconHistory,
-  IconPlug,
-  IconRss,
-  IconSparkles,
-  IconTrendUp,
-} from "../components/icons";
+import { MobileNavDrawer } from "../components/shell/MobileNavDrawer";
+import { IconGrid } from "../components/icons";
 
 export const handle: Screen = { home: "hot", name: "经济行情" };
 
@@ -175,24 +164,6 @@ export default function UserMarkets() {
   const activeSubRef = useRef({ symbol: selectedSymbol, tf: selectedTF });
 
   activeSubRef.current = { symbol: selectedSymbol, tf: selectedTF };
-
-  // Close mobile drawer on Escape key.
-  useEffect(() => {
-    if (!drawerOpen) {
-      return;
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setDrawerOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [drawerOpen]);
 
   /** Fetch historical + live snapshot window cleanly for a symbol/timeframe without tearing down WebSocket. */
   async function fetchCandleSnapshot(symbol: string, tf: string, showLoading = false) {
@@ -438,92 +409,13 @@ export default function UserMarkets() {
         </div>
       </div>
 
-      {/* Mobile Navigation Drawer */}
-      <div
-        className={`fixed inset-0 z-50 transition-opacity duration-300 lg:hidden ${
-          drawerOpen ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"
-        }`}
-        aria-hidden={!drawerOpen}
-      >
-        <div
-          className="absolute inset-0 bg-black/40 backdrop-blur-[2px]"
-          onClick={() => setDrawerOpen(false)}
-        />
-        <aside
-          className={`absolute inset-y-0 left-0 flex w-[280px] max-w-[82vw] flex-col border-r border-line bg-surface shadow-2xl transition-transform duration-300 ease-out ${
-            drawerOpen ? "translate-x-0" : "-translate-x-full"
-          }`}
-        >
-          <div className="flex h-14 items-center justify-between border-b border-line px-4">
-            <div className="flex items-center gap-2">
-              <IconGrid size={16} className="text-accent" />
-              <span className="text-[14px] font-semibold text-ink">{isEn ? "Menu" : "功能导航"}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              aria-label={isEn ? "Close menu" : "关闭菜单"}
-              className="flex size-8 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-            >
-              <IconClose size={17} />
-            </button>
-          </div>
-          <nav className="flex-1 overflow-y-auto p-3" aria-label={isEn ? "Mobile drawer navigation" : "快捷导航抽屉"}>
-            <div className="px-2 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wider text-ink-4">
-              {dict.nav.workspace}
-            </div>
-            <div className="flex flex-col gap-1">
-              <Link to="/hot" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconFlame size={17} /></span>
-                <span>{dict.nav.hot}</span>
-              </Link>
-              <Link to="/recommendations" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconSparkles size={17} /></span>
-                <span>{dict.nav.recommendations}</span>
-              </Link>
-              <Link to="/daily" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconDoc size={17} /></span>
-                <span>{dict.nav.daily}</span>
-              </Link>
-              <Link to="/sources" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconRss size={17} /></span>
-                <span>{dict.nav.sources}</span>
-              </Link>
-              <Link to="/interests" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconGrid size={17} /></span>
-                <span>{dict.nav.interests}</span>
-              </Link>
-              <Link to="/model" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconPlug size={17} /></span>
-                <span>{dict.nav.model}</span>
-              </Link>
-              <Link to="/markets" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control bg-bg-sunk px-2.5 text-[13.5px] font-semibold text-accent">
-                <span className="flex w-5 justify-center text-accent"><IconTrendUp size={17} /></span>
-                <span>{dict.nav.markets}</span>
-              </Link>
-            </div>
-            <div className="mt-4 border-t border-line/60 px-2 pb-1.5 pt-3 text-[11px] font-semibold uppercase tracking-wider text-ink-4">
-              {dict.nav.historyAndAbout}
-            </div>
-            <div className="flex flex-col gap-1">
-              <Link to="/history" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconHistory size={17} /></span>
-                <span>{dict.nav.history}</span>
-              </Link>
-              <Link to="/about" onClick={() => setDrawerOpen(false)} className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 hover:bg-bg-sunk hover:text-ink">
-                <span className="flex w-5 justify-center text-accent"><IconHeart size={17} /></span>
-                <span>{dict.nav.about}</span>
-              </Link>
-            </div>
-          </nav>
-          <div className="border-t border-line bg-surface/60 px-4 py-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-[13px] font-medium text-ink-3">{isEn ? "Theme" : "外观主题"}</span>
-              <ThemeSwitch className="w-[112px]" />
-            </div>
-          </div>
-        </aside>
-      </div>
+      <MobileNavDrawer
+        open={drawerOpen}
+        onClose={() => {
+          setDrawerOpen(false);
+        }}
+        locale={locale}
+      />
 
       {/* Asset Quote Cards */}
       <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">

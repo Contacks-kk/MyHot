@@ -1,6 +1,6 @@
 import type { MediaView } from "@aihot/contracts/site";
 import type { Screen } from "../components/shell/screens";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { data, Link, useLoaderData, useNavigate, useNavigation } from "react-router";
 import type { Route } from "./+types/user-hot";
 import { MediaThumbs } from "../features/feed/parts";
@@ -10,22 +10,13 @@ import { getDict } from "../lib/i18n";
 import { PersonalFunnel, type FunnelView } from "../features/feed/PersonalFunnel";
 import { CalendarPopover } from "../components/ui/CalendarPopover";
 import { SourceAvatar } from "../components/ui/SourceAvatar";
+import { MobileNavDrawer } from "../components/shell/MobileNavDrawer";
 import {
   IconCalendar,
   IconChevronDown,
   IconChevronRight,
-  IconClose,
-  IconDoc,
-  IconFlame,
-  IconSparkles,
   IconGrid,
-  IconHeart,
-  IconHistory,
-  IconPlug,
-  IconRss,
-  IconTrendUp,
 } from "../components/icons";
-import { ThemeSwitch } from "../components/shell/ThemeSwitch";
 
 export const handle: Screen = { tab: "hot", name: "个人热点榜单" };
 
@@ -107,24 +98,6 @@ export default function UserHot() {
 
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-
-  // Handle escape key to close navigation drawer
-  useEffect(() => {
-    if (!drawerOpen) {
-      return;
-    }
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setDrawerOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [drawerOpen]);
 
   // Optimistic navigation states: update immediately on user action for silky smooth feel
   const pendingParams = navigation.location ? new URLSearchParams(navigation.location.search) : null;
@@ -265,172 +238,13 @@ export default function UserHot() {
         </div>
       </div>
 
-      {/* 移动端侧滑抽屉柜（Drawer Cabinet：点击从左向右滑出） */}
-      <div
-        className={`fixed inset-0 z-50 transition-opacity duration-300 lg:hidden ${
-          drawerOpen ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
-        }`}
-        aria-hidden={!drawerOpen}
-      >
-        {/* 背景遮罩 */}
-        <div
-          className="absolute inset-0 bg-black/40 backdrop-blur-[2px]"
-          onClick={() => {
-            setDrawerOpen(false);
-          }}
-        />
-
-        {/* 抽屉面板（从左侧向右滑入） */}
-        <aside
-          className={`absolute inset-y-0 left-0 flex w-[280px] max-w-[82vw] flex-col border-r border-line bg-surface shadow-2xl transition-transform duration-300 ease-out ${
-            drawerOpen ? "translate-x-0" : "-translate-x-full"
-          }`}
-        >
-          {/* 抽屉顶栏 */}
-          <div className="flex h-14 items-center justify-between border-b border-line px-4">
-            <div className="flex items-center gap-2">
-              <IconGrid size={16} className="text-accent" />
-              <span className="text-[14px] font-semibold text-ink">{isEn ? "Menu" : "功能导航"}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setDrawerOpen(false);
-              }}
-              aria-label={isEn ? "Close menu" : "关闭菜单"}
-              className="flex size-8 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-            >
-              <IconClose size={17} />
-            </button>
-          </div>
-
-          {/* 抽屉内部导航列表（模型配置、关注项、我的日报、我的信源、历史归档、关于MyHOT） */}
-          <nav className="scrollbar-thin flex-1 overflow-y-auto px-3 py-4" aria-label="快捷导航抽屉">
-            <div className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-4">
-              {dict.nav.workspace}
-            </div>
-            <div className="flex flex-col gap-1">
-              <Link
-                to="/hot"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control bg-bg-sunk px-2.5 text-[13.5px] font-semibold text-accent transition-colors"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconFlame size={17} />
-                </span>
-                <span>{dict.nav.hot}</span>
-              </Link>
-              <Link
-                to="/interests"
-                onClick={() => {
-                  setDrawerOpen(false);
-                }}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconGrid size={17} />
-                </span>
-                <span>{dict.nav.interests}</span>
-              </Link>
-              <Link
-                to="/daily"
-                onClick={() => {
-                  setDrawerOpen(false);
-                }}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconDoc size={17} />
-                </span>
-                <span>{dict.nav.daily}</span>
-              </Link>
-              <Link
-                to="/model"
-                onClick={() => {
-                  setDrawerOpen(false);
-                }}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconPlug size={17} />
-                </span>
-                <span>{dict.nav.model}</span>
-              </Link>
-              <Link
-                to="/sources"
-                onClick={() => {
-                  setDrawerOpen(false);
-                }}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconRss size={17} />
-                </span>
-                <span>{dict.nav.sources}</span>
-              </Link>
-              <Link
-                to="/recommendations"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconSparkles size={17} />
-                </span>
-                <span>{dict.nav.recommendations}</span>
-              </Link>
-              <Link
-                to="/markets"
-                onClick={() => setDrawerOpen(false)}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconTrendUp size={17} />
-                </span>
-                <span>{dict.nav.markets}</span>
-              </Link>
-            </div>
-            <div className="mt-4 border-t border-line/60 px-2 pb-1.5 pt-3 text-[11px] font-semibold uppercase tracking-wider text-ink-4">
-              {dict.nav.historyAndAbout}
-            </div>
-            <div className="flex flex-col gap-1">
-              <Link
-                to="/history"
-                onClick={() => {
-                  setDrawerOpen(false);
-                }}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconHistory size={17} />
-                </span>
-                <span>{dict.nav.history}</span>
-              </Link>
-              <Link
-                to="/about"
-                onClick={() => {
-                  setDrawerOpen(false);
-                }}
-                className="flex h-10 items-center gap-2.5 rounded-control px-2.5 text-[13.5px] font-medium text-ink-3 transition-colors hover:bg-bg-sunk hover:text-ink"
-              >
-                <span className="flex w-5 justify-center text-accent">
-                  <IconHeart size={17} />
-                </span>
-                <span>{dict.nav.about}</span>
-              </Link>
-            </div>
-          </nav>
-
-          {/* 抽屉底栏：外观主题切换按钮 */}
-          <div className="border-t border-line bg-surface/60 px-4 py-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-[13px] font-medium text-ink-3">
-                {isEn ? "Theme Appearance" : "外观主题"}
-              </span>
-              <ThemeSwitch className="w-[112px]" />
-            </div>
-          </div>
-        </aside>
-      </div>
+      <MobileNavDrawer
+        open={drawerOpen}
+        onClose={() => {
+          setDrawerOpen(false);
+        }}
+        locale={locale}
+      />
 
       {/* Silky smooth subtle loading indicator line */}
       <div className="h-0.5 w-full overflow-hidden my-2">

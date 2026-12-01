@@ -80,9 +80,10 @@ export default function MorePage() {
         className="card mt-6 divide-y divide-line overflow-hidden text-[14px] text-ink-2 lg:hidden"
       >
         {[
-          ["/model", dict.nav.model],
           ["/sources", dict.nav.sources],
           ["/interests", dict.nav.interests],
+          ["/markets", dict.nav.markets],
+          ["/model", dict.nav.model],
           ["/history", dict.nav.history],
           ["/about", dict.nav.about],
         ].map(([to, label]) => (

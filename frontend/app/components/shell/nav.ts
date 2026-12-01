@@ -67,6 +67,53 @@ export function sidebarIsActive(item: NavItem, pathname: string): boolean {
   return pathname === item.to || pathname.startsWith(`${item.to}/`);
 }
 
+/** Return localized sections for the mobile slide-out menu, omitting routes already pinned on the bottom tab bar. */
+export function mobileDrawerSections(locale: Locale = "zh"): Array<{ title: string; items: NavItem[] }> {
+  const dict = getDict(locale);
+  return [
+    {
+      title: dict.nav.workspace,
+      items: [
+        {
+          to: "/sources",
+          label: dict.nav.sources,
+          icon: IconRss,
+        },
+        {
+          to: "/interests",
+          label: dict.nav.interests,
+          icon: IconGrid,
+        },
+        {
+          to: "/markets",
+          label: dict.nav.markets,
+          icon: IconTrendUp,
+        },
+        {
+          to: "/model",
+          label: dict.nav.model,
+          icon: IconPlug,
+        },
+      ],
+    },
+    {
+      title: dict.nav.historyAndAbout,
+      items: [
+        {
+          to: "/history",
+          label: dict.nav.history,
+          icon: IconHistory,
+        },
+        {
+          to: "/about",
+          label: dict.nav.about,
+          icon: IconHeart,
+        },
+      ],
+    },
+  ];
+}
+
 /**
  * The phone tab bar exposes personal hotspots, recommendations, daily reports, and account settings.
  * Each page declares its tab in components/shell/screens.ts.
