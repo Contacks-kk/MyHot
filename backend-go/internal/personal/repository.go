@@ -553,18 +553,31 @@ type FunnelCounts struct {
 	FilteredCount int64 `gorm:"column:filtered_count"`
 }
 
+type FunnelPage struct {
+	Items      []FunnelItem `json:"items"`
+	NextCursor *string      `json:"nextCursor"`
+	HasMore    bool         `json:"hasMore"`
+}
+
 type FunnelView struct {
 	TotalScanned  int64        `json:"totalScanned"`
 	PassedCount   int64        `json:"passedCount"`
 	FilteredCount int64        `json:"filteredCount"`
 	FilteredItems []FunnelItem `json:"filteredItems"`
+	NextCursor    *string      `json:"nextCursor"`
+	HasMore       bool         `json:"hasMore"`
 }
 
-/** Funnel calculates today's scan, pass, and filter metrics and lists recent filtered articles. */
-func (r *Repository) Funnel(ctx context.Context, userID int64) (FunnelView, error) {
+type funnelCursorCondition struct {
+	CreatedAt time.Time
+	ArticleID string
+}
+
+/** FunnelCounts calculates today's scanned, passed, and pending/filtered totals for the user. */
+func (r *Repository) FunnelCounts(ctx context.Context, userID int64) (FunnelCounts, error) {
 	var counts FunnelCounts
 
-	// 统计今日扫描、入库和被过滤数量
+	// Count today's distinct discovered articles across the user's enabled subscriptions
 	countQuery := `WITH today_scanned AS (
 		SELECT DISTINCT a.id AS article_id
 		FROM articles a
@@ -583,14 +596,33 @@ func (r *Repository) Funnel(ctx context.Context, userID int64) (FunnelView, erro
 		(SELECT count(*) FROM today_scanned t WHERE NOT EXISTS (SELECT 1 FROM user_evaluated e WHERE e.article_id = t.article_id)) AS filtered_count`
 
 	if err := r.db.WithContext(ctx).Raw(countQuery, userID, userID).Scan(&counts).Error; err != nil {
-		return FunnelView{}, err
+		return FunnelCounts{}, err
 	}
 
-	var items []FunnelItem
+	return counts, nil
+}
 
-	// 查询被过滤的最近文章列表
-	itemsQuery := `WITH today_scanned AS (
-		SELECT DISTINCT a.id AS article_id, a.title, s.name AS source, a.url, a.published_at, ad.discovered_at AS created_at
+/** funnelItemsSQL builds the parameterized SQL and arguments for today's pending/filtered article cursor query. */
+func funnelItemsSQL(userID int64, limit int, cursor *funnelCursorCondition) (string, []any) {
+	args := []any{userID, userID}
+	cursorClause := ""
+
+	// Apply keyset cursor predicate when continuing from a previous batch
+	if cursor != nil {
+		cursorClause = "WHERE (t.created_at < ? OR (t.created_at = ? AND t.article_id < ?))"
+		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.ArticleID)
+	}
+	args = append(args, limit+1)
+
+	// Deduplicate per article_id so item pagination matches filtered_count 1-to-1
+	query := fmt.Sprintf(`WITH today_scanned AS (
+		SELECT DISTINCT ON (a.id)
+			a.id AS article_id,
+			a.title,
+			coalesce(sub.name, s.name) AS source,
+			a.url,
+			a.published_at,
+			ad.discovered_at AS created_at
 		FROM articles a
 		JOIN article_discoveries ad ON ad.article_id = a.id
 		JOIN user_source_subscriptions sub ON sub.source_id = ad.source_id AND sub.enabled
@@ -598,27 +630,35 @@ func (r *Repository) Funnel(ctx context.Context, userID int64) (FunnelView, erro
 		WHERE sub.user_id = ?
 		  AND ad.discovered_at >= ((now() AT TIME ZONE 'Asia/Shanghai')::date::timestamp AT TIME ZONE 'Asia/Shanghai')
 		  AND ad.discovered_at <= now()
+		  AND NOT EXISTS (
+		  	SELECT 1 FROM user_article_results e
+		  	WHERE e.user_id = ? AND e.article_id = a.id
+		  )
+		ORDER BY a.id, ad.discovered_at DESC, sub.id DESC
 	)
 	SELECT t.article_id, t.title, t.source, t.url, t.published_at, t.created_at
 	FROM today_scanned t
-	WHERE NOT EXISTS (SELECT 1 FROM user_article_results e WHERE e.user_id = ? AND e.article_id = t.article_id)
-	ORDER BY t.created_at DESC
-	LIMIT 20`
+	%s
+	ORDER BY t.created_at DESC, t.article_id DESC
+	LIMIT ?`, cursorClause)
 
-	if err := r.db.WithContext(ctx).Raw(itemsQuery, userID, userID).Scan(&items).Error; err != nil {
-		return FunnelView{}, err
+	return query, args
+}
+
+/** FunnelItems fetches up to limit+1 deduplicated pending or filtered articles ordered by cursor keyset. */
+func (r *Repository) FunnelItems(ctx context.Context, userID int64, limit int, cursor *funnelCursorCondition) ([]FunnelItem, error) {
+	var items []FunnelItem
+	itemsQuery, args := funnelItemsSQL(userID, limit, cursor)
+
+	if err := r.db.WithContext(ctx).Raw(itemsQuery, args...).Scan(&items).Error; err != nil {
+		return nil, err
 	}
 
 	if items == nil {
 		items = []FunnelItem{}
 	}
 
-	return FunnelView{
-		TotalScanned:  counts.TotalScanned,
-		PassedCount:   counts.PassedCount,
-		FilteredCount: counts.FilteredCount,
-		FilteredItems: items,
-	}, nil
+	return items, nil
 }
 
 const personalSelect = `SELECT r.article_id,s.id AS source_id,s.icon_url AS source_icon_url,(coalesce(sub.id,0)>0) AS is_subscribed,r.relevance_score::float8 AS score,r.title,r.summary,r.reason,a.url,coalesce(sub.name,s.name) AS source,a.published_at,r.created_at,a.media FROM user_article_results r JOIN articles a ON a.id=r.article_id JOIN sources s ON s.id=a.source_id LEFT JOIN user_source_subscriptions sub ON sub.user_id=r.user_id AND sub.source_id=s.id`

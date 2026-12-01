@@ -198,6 +198,10 @@ test("unified hotspots carry today's funnel, date controls, and the requested de
   const $ = cheerio.load(await response.text());
   assert.equal($("h1").text(), "个人热点榜单");
   assert.match($("main").text(), /今日信息流与过滤动态/);
+  const funnelBtn = $('main button[aria-haspopup="dialog"]').filter((_, element) => $(element).text().includes("查看 1 篇待加工/已拦截清单"));
+  assert.equal(funnelBtn.length, 1);
+  assert.equal(funnelBtn.text().includes("▼"), false);
+  assert.equal($("#filtered-articles").length, 0);
   assert.match($("main").text(), /2000-01-02 · 北京时间全天/);
   const sidebar = $('nav[aria-label="主导航"]');
   assert.deepEqual(sidebar.find("a").slice(0, 6).map((_, element) => $(element).text().trim()).get(), ["个人热点榜单", "为你推荐", "我的日报", "信源", "标签", "模型配置"]);

@@ -296,6 +296,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/me/catalog", s.userCatalog)
 	mux.HandleFunc("GET /api/me/feed", s.withUser(s.feed))
 	mux.HandleFunc("GET /api/me/feed/funnel", s.withUser(s.funnel))
+	mux.HandleFunc("GET /api/me/feed/funnel/items", s.withUser(s.funnelItems))
 	mux.HandleFunc("GET /api/me/hot", s.withUser(s.hot))
 	mux.HandleFunc("GET /api/me/weather", s.withUser(s.getWeather))
 	mux.HandleFunc("GET /api/me/weather/locations", s.withUser(s.searchWeatherLocations))

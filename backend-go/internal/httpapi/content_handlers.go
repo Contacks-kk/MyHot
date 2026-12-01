@@ -78,6 +78,34 @@ func (s *Server) funnel(w http.ResponseWriter, r *http.Request, u userContext) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+/** funnelItems returns one cursor-paginated batch of today's pending or filtered articles. */
+func (s *Server) funnelItems(w http.ResponseWriter, r *http.Request, u userContext) {
+	query := r.URL.Query()
+	limit := 30
+	if raw := query.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			writeError(w, http.StatusBadRequest, "分页大小无效")
+			return
+		}
+		limit = parsed
+	}
+
+	// Query cursor-paginated batch for the authenticated user
+	page, err := s.Personal.FunnelItems(r.Context(), u.ID, query.Get("cursor"), limit)
+	var inputError *personal.InputError
+	if errors.As(err, &inputError) {
+		writeError(w, http.StatusBadRequest, inputError.Message)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "漏斗清单暂不可用")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, page)
+}
+
 /** hot returns only the authenticated user's processed hotspots for the requested time range. */
 func (s *Server) hot(w http.ResponseWriter, r *http.Request, u userContext) {
 	query := r.URL.Query()

@@ -2,6 +2,8 @@ package personal
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -382,7 +384,125 @@ func (s *Service) History(ctx context.Context) ([]Card, error) {
 	return s.repository.History(ctx)
 }
 
-/** Funnel returns today's scan and filter funnel metrics for the user. */
+const (
+	defaultFunnelLimit = 20
+	maxFunnelLimit     = 100
+	funnelCursorPrefix = "fn1."
+)
+
+type funnelCursorPayload struct {
+	AtMicro int64  `json:"at"`
+	ID      string `json:"id"`
+}
+
+/** encodeFunnelCursor serializes the keyset boundary into an opaque URL-safe token. */
+func encodeFunnelCursor(createdAt time.Time, articleID string) string {
+	payload := funnelCursorPayload{
+		AtMicro: createdAt.UnixMicro(),
+		ID:      articleID,
+	}
+	encoded, _ := json.Marshal(payload)
+	return funnelCursorPrefix + base64.RawURLEncoding.EncodeToString(encoded)
+}
+
+/** decodeFunnelCursor validates and parses a client-supplied funnel cursor token. */
+func decodeFunnelCursor(raw string) (*funnelCursorCondition, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	if !strings.HasPrefix(trimmed, funnelCursorPrefix) {
+		return nil, &InputError{Message: "分页游标无效"}
+	}
+
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(trimmed, funnelCursorPrefix))
+	if err != nil {
+		return nil, &InputError{Message: "分页游标无效"}
+	}
+
+	var payload funnelCursorPayload
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		return nil, &InputError{Message: "分页游标无效"}
+	}
+
+	id := strings.TrimSpace(payload.ID)
+	if payload.AtMicro <= 0 || id == "" || len(id) > 128 || id != payload.ID {
+		return nil, &InputError{Message: "分页游标无效"}
+	}
+
+	return &funnelCursorCondition{
+		CreatedAt: time.UnixMicro(payload.AtMicro).UTC(),
+		ArticleID: id,
+	}, nil
+}
+
+/** buildFunnelPage trims repository rows to limit and computes hasMore and nextCursor. */
+func buildFunnelPage(rows []FunnelItem, limit int) FunnelPage {
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	if rows == nil {
+		rows = []FunnelItem{}
+	}
+
+	var nextCursor *string
+	if hasMore && len(rows) > 0 {
+		last := rows[len(rows)-1]
+		token := encodeFunnelCursor(last.CreatedAt, last.ArticleID)
+		nextCursor = &token
+	}
+
+	return FunnelPage{
+		Items:      rows,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	}
+}
+
+/** Funnel returns today's scan and filter funnel metrics and initial page for the user. */
 func (s *Service) Funnel(ctx context.Context, userID int64) (FunnelView, error) {
-	return s.repository.Funnel(ctx, userID)
+	counts, err := s.repository.FunnelCounts(ctx, userID)
+	if err != nil {
+		return FunnelView{}, err
+	}
+
+	// Load initial batch using the shared cursor pagination pipeline
+	page, err := s.FunnelItems(ctx, userID, "", defaultFunnelLimit)
+	if err != nil {
+		return FunnelView{}, err
+	}
+
+	return FunnelView{
+		TotalScanned:  counts.TotalScanned,
+		PassedCount:   counts.PassedCount,
+		FilteredCount: counts.FilteredCount,
+		FilteredItems: page.Items,
+		NextCursor:    page.NextCursor,
+		HasMore:       page.HasMore,
+	}, nil
+}
+
+/** FunnelItems returns one cursor-paginated batch of today's pending or filtered articles. */
+func (s *Service) FunnelItems(ctx context.Context, userID int64, cursor string, limit int) (FunnelPage, error) {
+	if limit <= 0 {
+		limit = defaultFunnelLimit
+	}
+	if limit > maxFunnelLimit {
+		return FunnelPage{}, &InputError{Message: "分页大小无效"}
+	}
+
+	cond, err := decodeFunnelCursor(cursor)
+	if err != nil {
+		return FunnelPage{}, err
+	}
+
+	rows, err := s.repository.FunnelItems(ctx, userID, limit, cond)
+	if err != nil {
+		return FunnelPage{}, err
+	}
+
+	return buildFunnelPage(rows, limit), nil
 }

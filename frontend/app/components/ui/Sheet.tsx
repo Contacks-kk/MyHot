@@ -124,7 +124,7 @@ export function Sheet({ open, onClose, title, children, label, centered = false 
   if (typeof document === "undefined") return null;
   return createPortal(
     <Presence show={open} enter="anim-fade-in" exit="anim-fade-out" duration={220}>
-      <div className={`fixed inset-0 z-[70] flex flex-col justify-end ${centered ? "sm:items-center sm:justify-center sm:p-6" : ""}`}>
+      <div className={`fixed inset-0 z-[70] flex flex-col justify-end pr-[var(--modal-scrollbar-gap,0px)] ${centered ? "sm:items-center sm:justify-center sm:p-6 sm:pr-[calc(24px+var(--modal-scrollbar-gap,0px))]" : ""}`}>
         <button type="button" aria-label="关闭" tabIndex={-1} onClick={onClose} className="absolute inset-0 cursor-default bg-[rgba(8,14,15,0.42)]" />
         <div
           ref={panel}

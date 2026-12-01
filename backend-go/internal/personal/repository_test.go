@@ -81,3 +81,72 @@ func TestSaveInterestsBindsArraysAsSingleParameters(t *testing.T) {
 		}
 	}
 }
+
+/** TestFunnelCursorRoundTripAndPagination checks microsecond cursor fidelity, invalid inputs, and SQL binding. */
+func TestFunnelCursorRoundTripAndPagination(t *testing.T) {
+	ts := time.Date(2026, 12, 1, 12, 34, 56, 789123000, time.UTC)
+	token := encodeFunnelCursor(ts, "article-xyz")
+	cond, err := decodeFunnelCursor(token)
+	if err != nil || cond == nil {
+		t.Fatalf("unexpected decode error: %v", err)
+	}
+	if !cond.CreatedAt.Equal(ts) || cond.ArticleID != "article-xyz" {
+		t.Fatalf("decoded cursor mismatch: %+v", cond)
+	}
+
+	emptyCond, err := decodeFunnelCursor("")
+	if err != nil || emptyCond != nil {
+		t.Fatalf("empty cursor should decode to nil without error, got %+v, %v", emptyCond, err)
+	}
+
+	for _, invalid := range []string{
+		"bad",
+		"fn1.not-base64!",
+		"fn1.e30",
+		encodeFunnelCursor(time.UnixMicro(0), "article-1"),
+		encodeFunnelCursor(ts, ""),
+		encodeFunnelCursor(ts, " padded "),
+		encodeFunnelCursor(ts, strings.Repeat("a", 129)),
+	} {
+		_, err := decodeFunnelCursor(invalid)
+		var inputError *InputError
+		if !errors.As(err, &inputError) {
+			t.Fatalf("expected InputError for %q, got %v", invalid, err)
+		}
+	}
+
+	// Verify page truncation and nextCursor generation
+	morePage := buildFunnelPage([]FunnelItem{
+		{
+			ArticleID: "a2",
+			CreatedAt: ts,
+		},
+		{
+			ArticleID: "a1",
+			CreatedAt: ts.Add(-time.Minute),
+		},
+		{
+			ArticleID: "a0",
+			CreatedAt: ts.Add(-2 * time.Minute),
+		},
+	}, 2)
+	if !morePage.HasMore || len(morePage.Items) != 2 || morePage.NextCursor == nil {
+		t.Fatalf("expected hasMore page of 2 items, got %+v", morePage)
+	}
+
+	endPage := buildFunnelPage(morePage.Items, 2)
+	if endPage.HasMore || endPage.NextCursor != nil || len(endPage.Items) != 2 {
+		t.Fatalf("expected terminal page without cursor, got %+v", endPage)
+	}
+
+	// Verify SQL and parameter binding with and without cursor
+	firstSQL, firstArgs := funnelItemsSQL(42, 30, nil)
+	if len(firstArgs) != 3 || strings.Contains(firstSQL, "t.article_id <") || firstArgs[2] != 31 {
+		t.Fatalf("unexpected first-page query (%d args): %s", len(firstArgs), firstSQL)
+	}
+
+	nextSQL, nextArgs := funnelItemsSQL(42, 30, cond)
+	if len(nextArgs) != 6 || !strings.Contains(nextSQL, "WHERE (t.created_at < ? OR (t.created_at = ? AND t.article_id < ?))") || nextArgs[5] != 31 {
+		t.Fatalf("unexpected cursor query (%d args): %s", len(nextArgs), nextSQL)
+	}
+}
