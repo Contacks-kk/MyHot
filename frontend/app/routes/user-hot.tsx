@@ -327,7 +327,9 @@ export default function UserHot() {
         })}
         {!items.length && (
           <p className="py-10 text-center text-[13px] text-ink-4">
-            {isEn ? "No processed hotspots in this time range." : "这个时间范围内还没有已加工的个人热点。"}
+            {configured
+              ? (isEn ? "No hotspots in this time range." : "这个时间范围内还没有热点信息")
+              : (isEn ? "Configure your model to summarize hotspots." : "模型未配置不能总结热点哟")}
           </p>
         )}
       </div>
