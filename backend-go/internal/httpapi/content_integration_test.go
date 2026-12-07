@@ -19,7 +19,7 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 	ctx := context.Background()
 	prefix := fmt.Sprintf("rec_%d", time.Now().UnixNano())
 	tag, alias := prefix+"_tag", prefix+"_alias"
-	sources := make([]string, 5)
+	sources := make([]string, 6)
 	var feeds []string
 	var users []int64
 	t.Cleanup(func() {
@@ -39,7 +39,7 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 		sources[i] = fmt.Sprintf("%s_s%d", prefix, i)
 		feed := "https://fixture.example.invalid/" + sources[i] + ".xml"
 		exec(`INSERT INTO sources(id,name,kind,config) VALUES($1,$1,'rss',jsonb_build_object('feedUrl',$2::text))`, sources[i], feed)
-		if i < 4 {
+		if i < 5 {
 			feeds = append(feeds, feed)
 		}
 	}
@@ -67,6 +67,7 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 			VALUES($1,$2,$1,'https://fixture.example.invalid/'||$1,$1,'source excerpt',nullif($4,''),now(),
 				now()-make_interval(hours=>$3),now(),$5<>'',nullif($5,''))`, id, sources[source], hours, hash, backfill)
 		exec("INSERT INTO article_interest_labels(article_id,label_id) VALUES($1,$2)", id, tag)
+		exec("INSERT INTO article_discoveries(article_id,source_id,via) VALUES($1,$2,'fetch')", id, sources[source])
 		return id
 	}
 	publish := func(id string, visibility string, pending bool) {
@@ -84,6 +85,8 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 	add("extra_a2", 0, 4, "", "")
 	extraB := add("extra_b", 1, 6, "", "")
 	extraC := add("extra_c", 2, 7, "", "")
+	extraD := add("extra_d", 3, 8, "", "")
+	extraE := add("extra_e", 4, 9, "", "")
 	embargo := add("embargo", 2, 0, "", "")
 	withdrawn := add("withdrawn", 2, 0, "", "")
 	for _, record := range []struct {
@@ -95,8 +98,8 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 	publish(published, "public", false)
 	publish(embargo, "public", true)
 	publish(withdrawn, "withdrawn", false)
-	excluded := []string{owned, embargo, withdrawn, add("copy", 2, 0, "", duplicateHash),
-		add("old", 2, 192, "first-import", ""), add("backfill", 2, 0, "archive", ""), add("unapproved", 4, 0, "", "")}
+	excluded := []string{owned, otherPrivate, extraA, embargo, withdrawn, add("copy", 2, 0, "", duplicateHash),
+		add("old", 2, 192, "first-import", ""), add("backfill", 2, 0, "archive", ""), add("unapproved", 5, 0, "", "")}
 	var response struct {
 		Items   []recommendedArticleResponse
 		Page    int
@@ -110,22 +113,19 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 		response.Items[0].Score == nil || *response.Items[0].Score != 96 {
 		t.Fatalf("unexpected recommended list: %s", body)
 	}
-	firstPage := []string{published, otherPrivate, extraA, warm, extraB, extraC}
+	firstPage := []string{published, warm, extraB, extraC, extraD, extraE}
 	counts := map[string]int{}
 	for i, item := range response.Items {
 		if item.ArticleID != firstPage[i] {
 			t.Fatalf("page 1 item %d: got %s, want %s", i, item.ArticleID, firstPage[i])
 		}
 		counts[item.SourceID]++
-		if counts[item.SourceID] > 2 || slices.Contains(excluded, item.ArticleID) || strings.Contains(item.Summary, "private") {
+		if counts[item.SourceID] > 2 || slices.Contains(excluded, item.ArticleID) || item.IsSubscribed || strings.Contains(item.Summary, "private") {
 			t.Fatalf("ineligible recommendation: %+v", item)
 		}
-		if item.ArticleID == otherPrivate && (item.Score != nil || item.Summary != "source excerpt" || !item.IsSubscribed) {
-			t.Fatalf("private data or subscription flag leaked: %+v", item)
-		}
 	}
-	if !strings.Contains(string(body), otherPrivate) || !strings.Contains(string(body), warm) {
-		t.Fatal("unseen article from a followed source or recent first import is missing")
+	if strings.Contains(string(body), otherPrivate) || !strings.Contains(string(body), warm) {
+		t.Fatal("followed article leaked or recent first import is missing")
 	}
 	clients[0].request(t, "GET", "/api/me/articles/"+otherPrivate, nil, 404)
 	clients[1].request(t, "GET", "/api/me/articles/"+otherPrivate, nil, 200)
@@ -140,11 +140,11 @@ func TestTagRecommendationsIntegration(t *testing.T) {
 	}
 	// Exhaust the first candidate batch with the leading source, then verify the page spans batches.
 	for i := 0; i < 25; i++ {
-		add(fmt.Sprintf("over_quota_%02d", i), 0, 24, "", "")
+		add(fmt.Sprintf("over_quota_%02d", i), 1, 24, "", "")
 	}
 	add("duplicate_on_next_page", 3, 8, "", warmHash)
-	next := []string{add("next_a", 3, 9, "", ""), add("next_b", 3, 10, "", "")}
-	add("next_over_quota", 3, 11, "", "")
+	next := []string{add("next_a", 3, 10, "", ""), add("next_b", 4, 11, "", "")}
+	add("next_over_quota", 3, 12, "", "")
 	for i, want := range [][]string{firstPage, next, {}} {
 		page := i + 1
 		result := clients[0].request(t, "GET", fmt.Sprintf("/api/me/recommended-articles?page=%d", page), nil, 200)
@@ -247,6 +247,9 @@ func TestPersonalHotWindowOrderingAndHistoryIntegration(t *testing.T) {
 		token := seedTestUserSession(t, redisStore, id, "csrf", time.Hour)
 		clients = append(clients, authClient{handler: server.Handler(), cookie: testCookie(token), csrf: "csrf"})
 	}
+	if _, err := pool.Exec(ctx, "INSERT INTO user_source_subscriptions(user_id,source_id,name) VALUES($1,$2,'Content fixture')", users[0], source); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC().Add(-time.Minute)
 	for i := 0; i < 15; i++ {
 		id := fmt.Sprintf("%s_a%02d", prefix, i)
@@ -264,6 +267,9 @@ func TestPersonalHotWindowOrderingAndHistoryIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := pool.Exec(ctx, "INSERT INTO user_article_results(user_id,article_id,input_revision,model,relevance_score,title,summary) VALUES($1,$2,1,'fixture',$3,$2,'private-summary')", users[0], id, score); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, "INSERT INTO article_discoveries(article_id,source_id,via) VALUES($1,$2,'fetch')", id, source); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -311,6 +317,9 @@ func TestPersonalHotWindowOrderingAndHistoryIntegration(t *testing.T) {
 		if _, err := pool.Exec(ctx, "INSERT INTO user_article_results(user_id,article_id,input_revision,model,relevance_score,title,summary) VALUES($1,$2,1,'fixture',90,$2,'private-summary')", users[0], id); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := pool.Exec(ctx, "INSERT INTO article_discoveries(article_id,source_id,via) VALUES($1,$2,'fetch')", id, source); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := pool.Exec(ctx, "UPDATE articles SET published_at=NULL WHERE id=$1", prefix+"_day_00"); err != nil {
 		t.Fatal(err)
@@ -349,6 +358,20 @@ func TestPersonalHotWindowOrderingAndHistoryIntegration(t *testing.T) {
 	for _, path := range []string{"/api/me/hot?range=bad", "/api/me/hot?range=date&date=2000-02-30", "/api/me/hot?range=date&date=2999-01-01", "/api/me/hot?page=-1"} {
 		clients[0].request(t, "GET", path, nil, 400)
 	}
+	if _, err := pool.Exec(ctx, "UPDATE user_source_subscriptions SET enabled=false WHERE user_id=$1", users[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/me/hot", "/api/me/hot?range=today", "/api/me/hot?range=date&date=2000-01-02&page=1", "/api/me/hot?range=date&date=2000-01-02&page=2", "/api/me/feed"} {
+		result := clients[0].request(t, "GET", path, nil, 200)
+		if err := json.Unmarshal(result.Body.Bytes(), &dayResponse); err != nil || len(dayResponse.Items) != 0 || dayResponse.HasMore {
+			t.Fatalf("paused subscription remained on %s: %s", path, result.Body)
+		}
+	}
+	clients[0].request(t, "GET", "/api/me/articles/"+prefix+"_day_00", nil, 200)
+	clients[1].request(t, "GET", "/api/me/articles/"+prefix+"_day_00", nil, 404)
+	if _, err := pool.Exec(ctx, "UPDATE user_source_subscriptions SET enabled=true WHERE user_id=$1", users[0]); err != nil {
+		t.Fatal(err)
+	}
 	// Old article and analysis are retained, visible only in the read-only shared history.
 	historyID := prefix + "_history"
 	if _, err := pool.Exec(ctx, "INSERT INTO articles(id,source_id,identity_key,url,title,discovered_at,timeline_at,created_at) VALUES($1,$2,$1,'https://fixture.example.invalid/history','Historical title','2000-01-01','2000-01-01','2000-01-01')", historyID, source); err != nil {
@@ -362,6 +385,150 @@ func TestPersonalHotWindowOrderingAndHistoryIntegration(t *testing.T) {
 	}
 	if r := clients[0].request(t, "GET", "/api/me/feed", nil, 200); strings.Contains(r.Body.String(), "Historical summary") {
 		t.Fatal("history mixed into new personal results")
+	}
+}
+
+/** TestPersonalSourceMembershipIntegration reproduces multi-source ownership, archives, and recommendation exclusion. */
+func TestPersonalSourceMembershipIntegration(t *testing.T) {
+	pool, orm := authTestPools(t)
+	ctx := context.Background()
+	prefix := fmt.Sprintf("membership_%d", time.Now().UnixNano())
+	sources := []string{prefix + "_original", prefix + "_followed", prefix + "_third", prefix + "_outside"}
+	var users []int64
+	tag := prefix + "_tag"
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM user_accounts WHERE id=ANY($1)", users)
+		_, _ = pool.Exec(ctx, "DELETE FROM articles WHERE source_id=ANY($1)", sources)
+		_, _ = pool.Exec(ctx, "DELETE FROM sources WHERE id=ANY($1)", sources)
+		_, _ = pool.Exec(ctx, "DELETE FROM interest_labels WHERE id=$1", tag)
+	})
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var feeds []string
+	for i, source := range sources {
+		feed := "https://fixture.example.invalid/" + source + ".xml"
+		exec(`INSERT INTO sources(id,name,kind,config,icon_url) VALUES($1,$1,'rss',jsonb_build_object('feedUrl',$2::text),'https://fixture.example.invalid/icon')`, source, feed)
+		if i < 3 {
+			feeds = append(feeds, feed)
+		}
+	}
+	exec(`INSERT INTO interest_labels(id,name,name_key,kind,definition,status) VALUES($1,$1,$1,'topic','fixture','active')`, tag)
+	server := New(config.Config{SourceSchedule: config.SourceSchedule{RecommendationFeeds: feeds}}, pool, orm, nil)
+	store := attachTestRedis(t, server)
+	var clients []authClient
+	for i := 0; i < 2; i++ {
+		var userID int64
+		if err := pool.QueryRow(ctx, `INSERT INTO user_accounts(email,password_hash,verified_at) VALUES($1,'fixture',now()) RETURNING id`, fmt.Sprintf("%s_%d@example.invalid", prefix, i)).Scan(&userID); err != nil {
+			t.Fatal(err)
+		}
+		users = append(users, userID)
+		exec("INSERT INTO user_interests(user_id,label_ids) VALUES($1,$2)", userID, []string{tag})
+		clients = append(clients, authClient{handler: server.Handler(), cookie: testCookie(seedTestUserSession(t, store, userID, "csrf", time.Hour)), csrf: "csrf"})
+	}
+	add := func(suffix string, origin int, discoveries ...int) string {
+		t.Helper()
+		id := prefix + "_" + suffix
+		exec(`INSERT INTO articles(id,source_id,identity_key,url,title,excerpt,published_at,discovered_at,timeline_at)
+			VALUES($1,$2,$1,'https://fixture.example.invalid/'||$1,'I-HITL fixture','public source excerpt',now()-interval '1 minute',now(),now())`, id, sources[origin])
+		exec("INSERT INTO article_interest_labels(article_id,label_id) VALUES($1,$2)", id, tag)
+		for i, source := range discoveries {
+			exec(`INSERT INTO article_discoveries(article_id,source_id,via,discovered_at) VALUES($1,$2,'fetch',now()-interval '1 hour'+make_interval(mins=>$3))`, id, sources[source], i)
+		}
+		return id
+	}
+	owned := add("owned", 0, 0, 1, 2)
+	pending := add("pending", 0, 0, 1)
+	unseen := add("unseen", 0, 0)
+	alternate := add("alternate", 3, 3, 0)
+	exec(`INSERT INTO user_article_results(user_id,article_id,input_revision,model,relevance_score,title,summary)
+		VALUES($1,$2,1,'fixture',92,'Personal I-HITL','owner private summary'),($3,$4,1,'fixture',99,'Other private title','other private summary')`, users[0], owned, users[1], pending)
+	exec(`INSERT INTO user_source_subscriptions(user_id,source_id,name) VALUES($1,$2,'My arXiv'),($1,$3,'Other followed feed')`, users[0], sources[1], sources[2])
+	read := func(path string) []contentCard {
+		t.Helper()
+		response := clients[0].request(t, "GET", path, nil, 200)
+		var result struct{ Items []contentCard }
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Items
+	}
+	assertSource := func(source, name string) {
+		t.Helper()
+		cards := read("/api/me/hot")
+		if len(cards) != 1 || cards[0].ArticleID != owned || cards[0].SourceID != source || cards[0].Source != name || !cards[0].IsSubscribed {
+			t.Fatalf("unexpected followed hotspot: %+v", cards)
+		}
+		var detail contentCard
+		body := clients[0].request(t, "GET", "/api/me/articles/"+owned, nil, 200).Body.Bytes()
+		if err := json.Unmarshal(body, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if detail.SourceID != cards[0].SourceID || detail.Source != cards[0].Source || !detail.IsSubscribed || detail.Score != 92 {
+			t.Fatalf("detail and card disagree: %s", body)
+		}
+	}
+	assertSource(sources[1], "My arXiv")
+	if cards := read("/api/me/feed"); len(cards) != 1 || cards[0].SourceID != sources[1] {
+		t.Fatalf("feed membership mismatch: %+v", cards)
+	}
+	clients[1].request(t, "GET", "/api/me/articles/"+owned, nil, 404)
+	clients[0].request(t, "GET", "/api/me/articles/"+pending, nil, 404)
+	var recommendations struct{ Items []recommendedArticleResponse }
+	loadRecommendations := func() {
+		t.Helper()
+		body := clients[0].request(t, "GET", "/api/me/recommended-articles", nil, 200).Body.Bytes()
+		if err := json.Unmarshal(body, &recommendations); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range recommendations.Items {
+			if item.IsSubscribed || item.ArticleID == owned || strings.Contains(item.Summary, "private") {
+				t.Fatalf("ineligible recommendation: %+v", item)
+			}
+		}
+	}
+	loadRecommendations()
+	if len(recommendations.Items) != 2 {
+		t.Fatalf("expected only unseen and alternate discoveries: %+v", recommendations.Items)
+	}
+	for _, item := range recommendations.Items {
+		if (item.ArticleID != unseen && item.ArticleID != alternate) || item.SourceID != sources[0] || item.Score != nil {
+			t.Fatalf("wrong recommendation origin: %+v", item)
+		}
+	}
+
+	// A followed original takes precedence; otherwise choose the earliest followed discovery.
+	exec(`INSERT INTO user_source_subscriptions(user_id,source_id,name) VALUES($1,$2,'Followed original')`, users[0], sources[0])
+	assertSource(sources[0], "Followed original")
+	loadRecommendations()
+	if len(recommendations.Items) != 0 {
+		t.Fatal("following an alternate discovery did not remove recommendations")
+	}
+	exec("DELETE FROM user_source_subscriptions WHERE user_id=$1 AND source_id=$2", users[0], sources[0])
+	exec("UPDATE user_source_subscriptions SET enabled=false WHERE user_id=$1 AND source_id=$2", users[0], sources[1])
+	assertSource(sources[2], "Other followed feed")
+	exec("DELETE FROM user_source_subscriptions WHERE user_id=$1 AND source_id=$2", users[0], sources[2])
+
+	// Paused/deleted subscriptions hide cards but preserve owner-only historical details.
+	for _, path := range []string{"/api/me/hot", "/api/me/hot?range=today", "/api/me/feed"} {
+		if cards := read(path); len(cards) != 0 {
+			t.Fatalf("unfollowed result remained in %s: %+v", path, cards)
+		}
+	}
+	var archived contentCard
+	body := clients[0].request(t, "GET", "/api/me/articles/"+owned, nil, 200).Body.Bytes()
+	if err := json.Unmarshal(body, &archived); err != nil || archived.IsSubscribed || archived.SourceID != sources[0] {
+		t.Fatalf("invalid historical detail: %s (%v)", body, err)
+	}
+	loadRecommendations()
+	exec("UPDATE user_source_subscriptions SET enabled=true WHERE user_id=$1 AND source_id=$2", users[0], sources[1])
+	assertSource(sources[1], "My arXiv")
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM user_article_results WHERE user_id=$1 AND article_id=$2", users[0], owned).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("resubscription changed stored personal results: %d (%v)", count, err)
 	}
 }
 

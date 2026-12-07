@@ -128,7 +128,7 @@ const account = createServer((req,res)=>{
         sourceId: "fixture-source",
         sourceName: "Research feed",
         sourceKind: "rss",
-        isSubscribed: true,
+        isSubscribed: false,
         createdAt: "2026-10-04T00:00:00Z",
         matchedTags: ["Agent"],
       }],
@@ -137,6 +137,24 @@ const account = createServer((req,res)=>{
     }));
   }
   if(pathname==="/api/me/feed/funnel")return res.end(JSON.stringify({totalScanned:3,passedCount:2,filteredCount:1,filteredItems:[]}));
+  if (pathname === "/api/me/articles/fixture-personal") {
+    return res.end(JSON.stringify({
+      articleId: "fixture-personal",
+      title: `${user} personal article`,
+      originalTitle: "Original article",
+      summary: `${user} personal summary`,
+      reason: "Personal model result",
+      score: 92,
+      source: "My arXiv",
+      sourceId: "followed-source",
+      isSubscribed: user === "alice",
+      author: null,
+      url: "https://example.invalid/article",
+      publishedAt: null,
+      createdAt: "2026-10-04T00:00:00Z",
+      media: [],
+    }));
+  }
   if(pathname==="/api/me/hot")hotQueries.push(req.url!);
   if (["/api/me/feed", "/api/me/hot"].includes(pathname)) {
     const range = new URL(req.url!, "http://account.local").searchParams.get("range");
@@ -186,6 +204,24 @@ test("personal and API-backed pages require a verified user session before rende
 test("two user workspaces and their single-fetch identity are private and never mixed",async()=>{
   for(const user of ["alice","bob"]){for(const path of ["/","/hot.data?_routes=root","/hot"]){const response=await fetch(origin+path,{headers:{cookie:`myhot_session=${user}`}});assert.equal(response.status,200,logs);privateResponse(response);const body=await response.text();assert.match(body,new RegExp(user));assert.doesNotMatch(body,new RegExp(user==="alice"?"bob@example|bob private":"alice@example|alice private"));}}
   const loggedOut=await fetch(origin+"/");assert.doesNotMatch(await loggedOut.text(),/alice private|bob private/);
+});
+
+/** Check personal detail labels for followed and historical sources without presenting them as recommendations. */
+test("personal article details distinguish followed sources from archived personal results", async () => {
+  const bob = { Cookie: "myhot_session=bob" };
+  for (const [headers, expected, excluded] of [
+    [alice, "你已关注信源「My arXiv」", "历史个人热点"],
+    [bob, "历史个人热点，当前未关注此来源", "你已关注信源"],
+  ] as const) {
+    const response = await fetch(origin + "/my/articles/fixture-personal", { headers });
+    assert.equal(response.status, 200, logs);
+    privateResponse(response);
+    const $ = cheerio.load(await response.text());
+    assert.ok($("main").text().includes(expected));
+    assert.ok(!$("main").text().includes(excluded));
+    assert.ok(!$("main").text().includes("来自推荐信源"));
+    assert.equal($("button").filter((_, element) => $(element).text().includes("关注此信源")).length, headers === bob ? 1 : 0);
+  }
 });
 
 test("unified hotspots carry today's funnel, date controls, and the requested desktop and mobile navigation", async () => {

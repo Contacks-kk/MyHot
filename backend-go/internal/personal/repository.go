@@ -217,29 +217,30 @@ func (r *Repository) TestJobTerminal(ctx context.Context, id int64, kind string)
 	return terminal, err
 }
 
+/** Feed reads saved personal results with a currently followed discovery source. */
 func (r *Repository) Feed(ctx context.Context, userID int64) ([]Card, error) {
 	var items []Card
-	err := r.db.WithContext(ctx).Raw(personalSelect+` WHERE r.user_id=? ORDER BY r.created_at DESC LIMIT 50`, userID).Scan(&items).Error
+	err := r.db.WithContext(ctx).Raw(personalSelect+` WHERE r.user_id=? AND sub.id IS NOT NULL ORDER BY r.created_at DESC LIMIT 50`, userID).Scan(&items).Error
 	if items == nil {
 		items = []Card{}
 	}
 	return items, err
 }
 
-/** Hot reads the user's ranked results within an inclusive start and exclusive end. */
+/** Hot reads followed personal results within an inclusive start and exclusive end. */
 func (r *Repository) Hot(ctx context.Context, userID int64, window hotWindow) ([]Card, error) {
 	var items []Card
-	err := r.db.WithContext(ctx).Raw(personalSelect+` WHERE r.user_id=? AND coalesce(a.published_at,a.discovered_at)>=? AND coalesce(a.published_at,a.discovered_at)<? ORDER BY r.relevance_score DESC,coalesce(a.published_at,a.discovered_at) DESC,r.article_id LIMIT ? OFFSET ?`, userID, window.Start, window.End, window.Limit+1, window.Offset).Scan(&items).Error
+	err := r.db.WithContext(ctx).Raw(personalSelect+` WHERE r.user_id=? AND sub.id IS NOT NULL AND coalesce(a.published_at,a.discovered_at)>=? AND coalesce(a.published_at,a.discovered_at)<? ORDER BY r.relevance_score DESC,coalesce(a.published_at,a.discovered_at) DESC,r.article_id LIMIT ? OFFSET ?`, userID, window.Start, window.End, window.Limit+1, window.Offset).Scan(&items).Error
 	if items == nil {
 		items = []Card{}
 	}
 	return items, err
 }
 
-/** Article returns only a result belonging to the requesting user. */
+/** Article reads the owner's result and preserves archived access after unfollowing. */
 func (r *Repository) Article(ctx context.Context, userID int64, articleID string) (ArticleDetail, error) {
 	var item ArticleDetail
-	err := scanOne(r.db.WithContext(ctx).Raw(`SELECT r.article_id,s.id AS source_id,(coalesce(sub.id,0)>0) AS is_subscribed,r.relevance_score::float8 AS score,r.title,r.summary,r.reason,a.url,coalesce(sub.name,s.name) AS source,a.published_at,r.created_at,a.media,a.title AS original_title,a.author FROM user_article_results r JOIN articles a ON a.id=r.article_id JOIN sources s ON s.id=a.source_id LEFT JOIN user_source_subscriptions sub ON sub.user_id=r.user_id AND sub.source_id=s.id WHERE r.user_id=? AND r.article_id=?`, userID, articleID), &item)
+	err := scanOne(r.db.WithContext(ctx).Raw(personalColumns+`,a.title AS original_title,a.author `+personalFrom+` WHERE r.user_id=? AND r.article_id=?`, userID, articleID), &item)
 	return item, err
 }
 
@@ -292,15 +293,25 @@ const recommendationCandidatesSQL = `WITH followed_tags AS (
 			a.title,a.excerpt,a.url,a.published_at,a.discovered_at,
 			s.id AS source_id,s.name AS source_name,s.kind AS source_kind,s.icon_url AS source_icon_url,
 			(SELECT count(*) FROM user_source_subscriptions us WHERE us.source_id=s.id AND us.enabled) AS subscriber_count,
-			EXISTS (SELECT 1 FROM user_source_subscriptions us WHERE us.source_id=s.id AND us.user_id=? AND us.enabled) AS is_subscribed,
+			false AS is_subscribed,
 			tags.names,tags.matches
-		FROM articles a JOIN sources s ON s.id=a.source_id
+		FROM articles a
+		JOIN LATERAL (
+			SELECT src.id,src.name,src.kind,src.icon_url FROM article_discoveries ad JOIN sources src ON src.id=ad.source_id
+			WHERE ad.article_id=a.id AND src.health<>'failing' AND %s
+			ORDER BY (src.id=a.source_id) DESC,ad.discovered_at,src.id
+			LIMIT 1
+		) s ON true
 		JOIN LATERAL (
 			SELECT jsonb_agg(DISTINCT ft.name ORDER BY ft.name)::text AS names,count(DISTINCT ft.id) AS matches
 			FROM article_interest_labels al JOIN followed_tags ft ON ft.id=al.label_id WHERE al.article_id=a.id
 		) tags ON tags.matches>0
-		WHERE s.health<>'failing' AND %s
-		  AND ` + sourceschedule.RecommendationArticleWindow + `%s
+		WHERE ` + sourceschedule.RecommendationArticleWindow + `
+		  AND NOT EXISTS (
+			SELECT 1 FROM article_discoveries ad
+			JOIN user_source_subscriptions us ON us.source_id=ad.source_id AND us.enabled
+			WHERE ad.article_id=a.id AND us.user_id=?
+		  )%s
 	)`
 
 const recommendationFilterSQL = `FROM candidates c LEFT JOIN (?) p ON p.article_id=c.id
@@ -320,14 +331,14 @@ const recommendationCardSQL = `SELECT c.id AS article_id,c.identity_key,c.finger
 
 /** recommendationQuery applies the shared eligibility rules and deterministic ranking. */
 func recommendationQuery(db *gorm.DB, userID int64, feeds []string, projection string, ids []string) (string, []any) {
-	args := []any{userID, userID, userID, model.TextArray(feeds)}
+	args := []any{userID, userID, model.TextArray(feeds), userID}
 	restrict := ""
 	if len(ids) > 0 {
 		restrict = " AND a.id IN ?"
 		args = append(args, ids)
 	}
 	args = append(args, publiccontent.RecommendationPublications(db))
-	query := fmt.Sprintf(recommendationCandidatesSQL, sourceschedule.RecommendationFeedSQL("s"), restrict) +
+	query := fmt.Sprintf(recommendationCandidatesSQL, sourceschedule.RecommendationFeedSQL("src"), restrict) +
 		" " + projection + " " + recommendationFilterSQL
 	return query, args
 }
@@ -661,4 +672,17 @@ func (r *Repository) FunnelItems(ctx context.Context, userID int64, limit int, c
 	return items, nil
 }
 
-const personalSelect = `SELECT r.article_id,s.id AS source_id,s.icon_url AS source_icon_url,(coalesce(sub.id,0)>0) AS is_subscribed,r.relevance_score::float8 AS score,r.title,r.summary,r.reason,a.url,coalesce(sub.name,s.name) AS source,a.published_at,r.created_at,a.media FROM user_article_results r JOIN articles a ON a.id=r.article_id JOIN sources s ON s.id=a.source_id LEFT JOIN user_source_subscriptions sub ON sub.user_id=r.user_id AND sub.source_id=s.id`
+const personalColumns = `SELECT r.article_id,s.id AS source_id,s.icon_url AS source_icon_url,(sub.id IS NOT NULL) AS is_subscribed,r.relevance_score::float8 AS score,r.title,r.summary,r.reason,a.url,coalesce(sub.name,s.name) AS source,a.published_at,r.created_at,a.media`
+
+// Resolve one followed discovery for both cards and details; unsubscribed archives keep the original source.
+const personalFrom = `FROM user_article_results r JOIN articles a ON a.id=r.article_id
+	LEFT JOIN LATERAL (
+		SELECT us.id,us.source_id,us.name FROM article_discoveries ad
+		JOIN user_source_subscriptions us ON us.source_id=ad.source_id AND us.user_id=r.user_id AND us.enabled
+		WHERE ad.article_id=a.id
+		ORDER BY (ad.source_id=a.source_id) DESC,ad.discovered_at,us.id
+		LIMIT 1
+	) sub ON true
+	JOIN sources s ON s.id=coalesce(sub.source_id,a.source_id)`
+
+const personalSelect = personalColumns + ` ` + personalFrom

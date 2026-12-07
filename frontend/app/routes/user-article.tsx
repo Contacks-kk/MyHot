@@ -95,7 +95,7 @@ export default function UserArticle() {
     };
   }, [toastMessage]);
 
-  /** Follow the origin source of this recommended article. */
+  /** Follow the displayed source of an archived personal article. */
   async function handleSubscribe() {
     if (!article.sourceId || isSubscribed || subscribing) {
       return;
@@ -230,12 +230,12 @@ export default function UserArticle() {
                 <span className="text-[18px]">✨</span>
                 <div>
                   <div className="text-[13px] font-semibold text-ink">
-                    {isEn ? `Recommended from "${article.source}"` : `来自推荐信源「${article.source}」`}
+                    {isEn ? "Archived personal hotspot" : "历史个人热点，当前未关注此来源"}
                   </div>
                   <div className="text-[11.5px] text-ink-3">
                     {isEn
-                      ? "Discovered through your tag preferences. Follow to automatically track upcoming articles."
-                      : "根据你关注的标签推荐。关注该信源后，系统将自动为你跟踪后续资讯。"}
+                      ? `You are not currently following "${article.source}". Follow to track future articles.`
+                      : `当前未关注信源「${article.source}」。关注后，系统将为你跟踪后续资讯。`}
                   </div>
                 </div>
               </div>

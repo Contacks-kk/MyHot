@@ -1,6 +1,6 @@
 import type { Screen } from "../components/shell/screens";
 import { useEffect, useState } from "react";
-import { Link, useLoaderData, useNavigate, useNavigation } from "react-router";
+import { Link, useLoaderData, useNavigate, useNavigation, useRevalidator } from "react-router";
 import type { Route } from "./+types/user-recommendations";
 import { userApiGet, userApiMe } from "../lib/user-api.server";
 import { useLocalePreference } from "../lib/local-state";
@@ -67,6 +67,7 @@ function hostOf(url: string): string {
 export default function UserRecommendations() {
   const { csrfToken, items: initialItems, page, hasMore } = useLoaderData<typeof loader>();
   const navigation = useNavigation();
+  const revalidator = useRevalidator();
   const locale = useLocalePreference();
   const dict = getDict(locale);
   const isEn = locale === "en";
@@ -125,17 +126,9 @@ export default function UserRecommendations() {
         throw new Error(failure?.error || (isEn ? "Failed to subscribe" : "关注信源失败"));
       }
 
-      // 实时将当前列表中该信源的所有文章标记为已关注
-      setItems((prev) =>
-        prev.map((item) =>
-          item.sourceId === sourceId
-            ? {
-                ...item,
-                isSubscribed: true,
-              }
-            : item
-        )
-      );
+      // Remove this source immediately, then reconcile articles shared by other sources.
+      setItems((prev) => prev.filter((item) => item.sourceId !== sourceId));
+      void revalidator.revalidate();
 
       setToastMessage(
         isEn
