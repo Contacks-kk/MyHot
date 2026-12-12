@@ -1,3 +1,4 @@
+import { HealthPanel, type ModelHealth } from "../features/feed/RecoveryPanel";
 import { BackLink } from "../components/ui/BackLink";
 import type { Screen } from "../components/shell/screens";
 import { useState, type FormEvent } from "react";
@@ -12,11 +13,16 @@ export const handle: Screen = { tab: "me", name: "模型配置" };
 
 /** Load the user's current model configuration and CSRF token. */
 export async function loader({ request }: Route.LoaderArgs) {
-  const [user, model] = await Promise.all([
+  const [user, model, health] = await Promise.all([
     userApiMe(request),
     userApiGet<{ configured: boolean; baseUrl: string; model: string; apiKeySet?: boolean }>(request, "/api/me/model"),
+    userApiGet<ModelHealth>(request, "/api/me/model/health").catch(() => null),
   ]);
-  return { csrfToken: user?.csrfToken ?? "", ...model };
+  return {
+    csrfToken: user?.csrfToken ?? "",
+    health,
+    ...model,
+  };
 }
 
 export const meta: Route.MetaFunction = () => [{ title: "模型配置 · MyHOT" }, { name: "robots", content: "noindex, nofollow" }];
@@ -107,6 +113,7 @@ export default function ModelSettings() {
       setError(e instanceof Error ? e.message : isEn ? "Connection test failed" : "连接测试失败");
     } finally {
       setBusy(false);
+      void revalidator.revalidate();
     }
   }
 
@@ -177,6 +184,7 @@ export default function ModelSettings() {
           </button>
         </div>
       </form>
+      {initial.health && initial.configured && <HealthPanel health={initial.health} en={isEn} />}
     </main>
   );
 }

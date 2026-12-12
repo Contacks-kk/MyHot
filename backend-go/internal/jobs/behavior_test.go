@@ -275,8 +275,12 @@ func TestPlanUserDispatchesSplitsSmallDirectVsBatchTriageAndRespectsQuota(t *tes
 	}
 
 	articles, triages = planUserDispatches(10, makeItems(10), 1, true)
-	if len(articles) != 1 || len(triages) != 0 {
-		t.Fatalf("remaining=1 dispatch = %d articles / %d triages, want 1/0", len(articles), len(triages))
+	if len(articles) != 0 || len(triages) != 1 || len(triages[0].Items) != 10 {
+		t.Fatal("budget must preserve every screening candidate")
+	}
+	articles, triages = planUserDispatches(10, makeItems(28), 0, true)
+	if len(articles) != 3 || len(triages) != 1 || !articles[0].Deferred || !triages[0].Deferred {
+		t.Fatal("exhausted budget must defer the full dispatch")
 	}
 }
 

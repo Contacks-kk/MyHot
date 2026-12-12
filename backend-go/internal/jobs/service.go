@@ -20,7 +20,9 @@ import (
 	"aihot/backend-go/internal/provider"
 	"aihot/backend-go/internal/tagging"
 
+	"crypto/subtle"
 	"github.com/jackc/pgx/v5"
+	"github.com/riverqueue/river"
 )
 
 const (
@@ -44,6 +46,8 @@ func (e *permanentJobError) Unwrap() error { return e.cause }
 // Service coordinates private article processing, connection tests, and
 // daily reports for both River workers and HTTP-triggered queue operations.
 type Service struct {
+	gate         modelGate
+	queue        *river.Client[pgx.Tx]
 	repository   *Repository
 	config       config.Config
 	chat         provider.ChatFunc
@@ -264,9 +268,6 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 				return err
 			}
 			remaining := dailyLimit - used
-			if remaining <= 0 {
-				continue
-			}
 
 			articleDispatches, triageDispatches := planUserDispatches(userID, byUser[userID].items, remaining, enqueueTriage != nil)
 			if enqueueArticle != nil {
@@ -294,7 +295,7 @@ func (s *Service) ScanWithTriage(ctx context.Context, enqueueArticle ArticleEnqu
 
 /** ProcessTriageBatch runs one compact LLM triage call over <=25 candidates and enqueues up to Top 5 deep articles. */
 func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, jobID int64, attempt int, enqueueArticle TriageArticleEnqueuer) error {
-	if !s.config.PersonalizationEnabled || len(args.Items) == 0 {
+	if !s.config.PersonalizationEnabled || !s.config.ModelCallsEnabled || len(args.Items) == 0 {
 		return nil
 	}
 	state, err := s.repository.TriageUserState(ctx, args.UserID, args.ModelVersion, args.PreferenceVersion)
@@ -319,14 +320,12 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 		if existing[item.ArticleID] {
 			continue
 		}
-		if item.ColdStart {
-			eligible, err := s.coldTriageEligible(ctx, args, item)
-			if err != nil {
-				return err
-			}
-			if !eligible {
-				continue
-			}
+		eligible, err := s.triageEligible(ctx, args, item)
+		if err != nil {
+			return err
+		}
+		if !eligible {
+			continue
 		}
 		candidates = append(candidates, item)
 	}
@@ -344,19 +343,19 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 	}
 	remaining := s.dailyCallLimit() - used
 	if remaining <= 0 {
-		return nil
+		return errDailyQuotaReached
 	}
 
 	needsTriage := slices.ContainsFunc(candidates, func(item TriageCandidate) bool {
 		return needsColdStartTriage(item.ColdStart, item.FilterMode, item.MatchedHints)
 	})
-	if (!needsTriage && len(candidates) <= triageThreshold) || remaining == 1 {
+	if !needsTriage && len(candidates) <= triageThreshold && args.OriginalID == 0 && len(args.Items) <= triageThreshold {
 		if enqueueArticle == nil {
 			return nil
 		}
-		limit := min(len(candidates), remaining)
-		for _, item := range candidates[:limit] {
+		for _, item := range candidates {
 			if err := enqueueArticle(ctx, ArticleArgs{
+				RecoveryInfo:      args.RecoveryInfo.child(),
 				UserID:            args.UserID,
 				ArticleID:         item.ArticleID,
 				SourceID:          item.SourceID,
@@ -372,7 +371,7 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 		return nil
 	}
 
-	maxPick := min(triageTopK, remaining-1, len(candidates))
+	maxPick := min(triageTopK, len(candidates))
 	prompt := buildTriagePrompt(candidates, maxPick, state.Keywords, state.EntityIDs, s.entities)
 	secret, err := modelconfig.Decrypt(s.config.UserAPIKeyEncryptionKey, state.EncryptedKey)
 	if err != nil {
@@ -381,32 +380,23 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 	defer clear(secret)
 
 	logical := fmt.Sprintf("triage:%d:%s:job:%d:attempt:%d", args.UserID, args.BatchKey, jobID, attempt)
-	receipt, err := s.startQuotaReceipt(ctx, args.UserID, "article", "", state.Model, logical, prompt, dayStartUTC)
-	if errors.Is(err, errDailyQuotaReached) {
-		return nil
-	}
+	receipt, out, err := s.guardedCall(ctx, args.UserID, state.ModelVersion, "article", "", logical, prompt, provider.Config{
+		BaseURL: state.BaseURL,
+		APIKey:  string(secret),
+		Model:   state.Model,
+	})
 	if err != nil {
 		return err
-	}
-
-	out, callErr := modelCall(s.chat, ctx, provider.Config{BaseURL: state.BaseURL, APIKey: string(secret), Model: state.Model}, prompt)
-	if callErr != nil {
-		_ = s.finishReceipt(ctx, receipt, out.Usage, callErr)
-		return callErr
 	}
 	picked, parseErr := parseTriageSelection(out.Text, len(candidates), maxPick)
 	if parseErr != nil {
 		return s.failReceipt(ctx, receipt, out.Usage, parseErr.Error())
 	}
-	if err := s.finishReceipt(ctx, receipt, out.Usage, nil); err != nil {
-		return err
-	}
-	if enqueueArticle == nil {
-		return nil
-	}
-	for _, oneBased := range picked {
-		chosen := candidates[oneBased-1]
-		if err := enqueueArticle(ctx, ArticleArgs{
+	children := make([]ArticleArgs, 0, len(picked))
+	for _, index := range picked {
+		chosen := candidates[index-1]
+		children = append(children, ArticleArgs{
+			RecoveryInfo:      args.RecoveryInfo.child(),
 			UserID:            args.UserID,
 			ArticleID:         chosen.ArticleID,
 			SourceID:          chosen.SourceID,
@@ -415,22 +405,39 @@ func (s *Service) ProcessTriageBatch(ctx context.Context, args TriageBatchArgs, 
 			PreferenceVersion: state.PreferenceVersion,
 			ColdStart:         chosen.ColdStart,
 			FilterMode:        chosen.FilterMode,
-		}); err != nil {
-			return err
+		})
+	}
+
+	// Commit selected children and the paid screening receipt together.
+	if s.queue != nil {
+		return persistPaid(ctx, func() error {
+			return s.repository.saveScreening(ctx, s.queue, receipt, out.Usage, children)
+		})
+	}
+	if err := s.finishReceipt(ctx, receipt, out.Usage, nil); err != nil {
+		return err
+	}
+	if enqueueArticle != nil {
+		for _, child := range children {
+			if err := enqueueArticle(ctx, child); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-/** coldTriageEligible rechecks article age, subscription and effective labels before model calls. */
-func (s *Service) coldTriageEligible(ctx context.Context, batch TriageBatchArgs, item TriageCandidate) (bool, error) {
+/** triageEligible rechecks article age, subscription and effective labels before model calls. */
+func (s *Service) triageEligible(ctx context.Context, batch TriageBatchArgs, item TriageCandidate) (bool, error) {
 	input, err := s.repository.ArticleInput(ctx, ArticleArgs{
 		UserID:            batch.UserID,
 		ArticleID:         item.ArticleID,
 		SourceID:          item.SourceID,
 		ModelVersion:      batch.ModelVersion,
 		PreferenceVersion: batch.PreferenceVersion,
-		ColdStart:         true,
+		RecoveryInfo:      batch.RecoveryInfo,
+		Revision:          item.Revision,
+		ColdStart:         item.ColdStart,
 		FilterMode:        item.FilterMode,
 	})
 	if errors.Is(err, errRecordNotFound) {
@@ -439,12 +446,12 @@ func (s *Service) coldTriageEligible(ctx context.Context, batch TriageBatchArgs,
 	if err != nil {
 		return false, err
 	}
-	_, matched, err := s.matchArticleInput(ctx, input, true, item.SourceID)
+	_, matched, err := s.matchArticleInput(ctx, input, item.ColdStart, item.SourceID)
 	return matched, err
 }
 
 func (s *Service) ProcessArticle(ctx context.Context, args ArticleArgs, jobID int64, attempt int) error {
-	if !s.config.PersonalizationEnabled {
+	if !s.config.PersonalizationEnabled || !s.config.ModelCallsEnabled {
 		return nil
 	}
 	exists, err := s.repository.ArticleResultExists(ctx, args.UserID, args.ArticleID)
@@ -463,11 +470,6 @@ func (s *Service) ProcessArticle(ctx context.Context, args ArticleArgs, jobID in
 	if err != nil || !matched {
 		return err
 	}
-	dayStartUTC, err := shanghaiDayStartUTC(time.Now())
-	if err != nil {
-		return err
-	}
-
 	body := truncateRunes(input.Body, 16000, "\n[内容已截断]")
 	excerpt := truncateRunes(input.Excerpt, 3000, "")
 	interestContext := ""
@@ -500,17 +502,13 @@ func (s *Service) ProcessArticle(ctx context.Context, args ArticleArgs, jobID in
 	}
 	defer clear(secret)
 	logical := fmt.Sprintf("article:%d:%s:job:%d:attempt:%d", args.UserID, args.ArticleID, jobID, attempt)
-	receipt, err := s.startQuotaReceipt(ctx, args.UserID, "article", args.ArticleID, input.Model, logical, prompt, dayStartUTC)
-	if errors.Is(err, errDailyQuotaReached) {
-		return nil
-	}
+	receipt, out, err := s.guardedCall(ctx, args.UserID, args.ModelVersion, "article", args.ArticleID, logical, prompt, provider.Config{
+		BaseURL: input.BaseURL,
+		APIKey:  string(secret),
+		Model:   input.Model,
+	})
 	if err != nil {
 		return err
-	}
-	out, callErr := modelCall(s.chat, ctx, provider.Config{BaseURL: input.BaseURL, APIKey: string(secret), Model: input.Model}, prompt)
-	if callErr != nil {
-		_ = s.finishReceipt(ctx, receipt, out.Usage, callErr)
-		return callErr
 	}
 	receiptFinished := false
 	defer func() {
@@ -541,7 +539,7 @@ func (s *Service) ProcessArticle(ctx context.Context, args ArticleArgs, jobID in
 	}
 	result := model.UserArticleResult{UserID: args.UserID, ArticleID: args.ArticleID, InputRevision: input.Revision, Model: input.Model, RelevanceScore: *output.Score, Title: output.Title, Summary: output.Summary, Reason: reason}
 	usage, _ := json.Marshal(out.Usage)
-	if err = s.repository.SaveArticleResultAndReceipt(ctx, result, receipt, usage); err != nil {
+	if err = persistPaid(ctx, func() error { return s.repository.SaveArticleResultAndReceipt(ctx, result, receipt, usage) }); err != nil {
 		return err
 	}
 	receiptFinished = true
@@ -575,7 +573,7 @@ func (s *Service) ScheduleDailyReports(ctx context.Context, enqueue DailyEnqueue
 }
 
 func (s *Service) ProcessDailyReport(ctx context.Context, args DailyArgs, jobID int64, attempt int) error {
-	if !s.config.PersonalizationEnabled {
+	if !s.config.PersonalizationEnabled || !s.config.ModelCallsEnabled {
 		return nil
 	}
 	start, end, err := dailyWindow(args.Date)
@@ -639,14 +637,13 @@ func (s *Service) generateDailyReport(ctx context.Context, userID int64, reportD
 	}
 	prompt := "根据以下用户个人热点结果，写一份中文日报。只总结输入内容，不编造事实。只返回 JSON，字段为 title 和 summary（分主题分点，简洁）。\n\n" + string(input)
 	logical := fmt.Sprintf("daily:%d:%s:job:%d:attempt:%d", userID, reportDate, jobID, attempt)
-	receipt, err := s.startReceipt(ctx, userID, "daily", "", config.Model, logical, prompt)
+	receipt, out, err := s.guardedCall(ctx, userID, config.Version, "daily", "", logical, prompt, provider.Config{
+		BaseURL: config.BaseURL,
+		APIKey:  string(secret),
+		Model:   config.Model,
+	})
 	if err != nil {
-		return err
-	}
-	out, callErr := modelCall(s.chat, ctx, provider.Config{BaseURL: config.BaseURL, APIKey: string(secret), Model: config.Model}, prompt)
-	if callErr != nil {
-		_ = s.finishReceipt(ctx, receipt, out.Usage, callErr)
-		return callErr
+		return &permanentJobError{cause: err}
 	}
 	receiptFinished := false
 	defer func() {
@@ -685,9 +682,9 @@ func (s *Service) generateDailyReport(ctx context.Context, userID int64, reportD
 		if marshalErr != nil {
 			return marshalErr
 		}
-		err = s.repository.SaveManualDailyReportAndReceipt(ctx, report, issue, receipt, usage)
+		err = persistPaid(ctx, func() error { return s.repository.SaveManualDailyReportAndReceipt(ctx, report, issue, receipt, usage) })
 	} else {
-		err = s.repository.SaveDailyReportAndReceipt(ctx, report, receipt, usage)
+		err = persistPaid(ctx, func() error { return s.repository.SaveDailyReportAndReceipt(ctx, report, receipt, usage) })
 	}
 	if err != nil {
 		return err
@@ -713,14 +710,13 @@ func (s *Service) compactManualDaily(ctx context.Context, userID, jobID int64, a
 			}
 			prompt := "整理以下个人热点，保留重要事实供最终日报汇总。不要编造，只返回 JSON，字段为 title 和 summary。\n\n" + string(input)
 			logical := fmt.Sprintf("daily-batch:%d:job:%d:attempt:%d:part:%d", userID, jobID, attempt, sequence)
-			receipt, err := s.startReceipt(ctx, userID, "daily", "", config.Model, logical, prompt)
+			receipt, out, err := s.guardedCall(ctx, userID, config.Version, "daily", "", logical, prompt, provider.Config{
+				BaseURL: config.BaseURL,
+				APIKey:  string(secret),
+				Model:   config.Model,
+			})
 			if err != nil {
-				return nil, err
-			}
-			out, err := modelCall(s.chat, ctx, provider.Config{BaseURL: config.BaseURL, APIKey: string(secret), Model: config.Model}, prompt)
-			if err != nil {
-				_ = s.finishReceipt(ctx, receipt, out.Usage, err)
-				return nil, err
+				return nil, &permanentJobError{cause: err}
 			}
 			var result struct {
 				Title   string `json:"title"`
@@ -759,15 +755,21 @@ func (s *Service) ProcessConnectionTest(ctx context.Context, args ConnectionTest
 	}
 	defer clear(secret)
 	out, callErr := modelCall(s.chat, ctx, provider.Config{BaseURL: args.BaseURL, Model: args.Model, APIKey: string(secret)}, ConnectionTestPrompt)
+	if callErr == nil {
+		// Only a test using the actual saved endpoint, model and secret may reset the gate.
+		current, readErr := s.repository.DailyModel(ctx, args.UserID)
+		if readErr == nil && current.Model == args.Model && current.BaseURL == args.BaseURL {
+			stored, decryptErr := modelconfig.Decrypt(s.config.UserAPIKeyEncryptionKey, current.EncryptedKey)
+			if decryptErr == nil && subtle.ConstantTimeCompare(stored, secret) == 1 {
+				s.gate.change(ctx, args.UserID, current.Version, func(c *circuit) { *c = circuit{} })
+			}
+			clear(stored)
+		}
+	}
 	if err := s.finishReceipt(ctx, args.ReceiptID, out.Usage, callErr); err != nil {
 		return err
 	}
 	return callErr
-}
-
-func (s *Service) startReceipt(ctx context.Context, userID int64, purpose, articleID, modelName, logical, prompt string) (int64, error) {
-	sum := sha256.Sum256([]byte(prompt))
-	return s.repository.StartReceipt(ctx, userID, purpose, articleID, modelName, logical, hex.EncodeToString(sum[:]))
 }
 
 func (s *Service) finishReceipt(ctx context.Context, id int64, usage provider.Usage, err error) error {
@@ -779,7 +781,9 @@ func (s *Service) finishReceipt(ctx context.Context, id int64, usage provider.Us
 
 func (s *Service) failReceipt(ctx context.Context, id int64, usage provider.Usage, message string) error {
 	err := errors.New(message)
-	_ = s.finishReceipt(ctx, id, usage, err)
+	if saveErr := s.finishReceipt(ctx, id, usage, err); saveErr != nil {
+		return &permanentJobError{cause: errUncertain}
+	}
 	return err
 }
 
@@ -879,14 +883,21 @@ func hasConfiguredInterests(keywords, entityIDs []string) bool {
 
 /** planUserDispatches partitions surviving user candidates into direct Stage 3 articles or Stage 2 triage batches. */
 func planUserDispatches(userID int64, items []userScanCandidate, remaining int, allowTriage bool) ([]ArticleArgs, []TriageBatchArgs) {
-	if len(items) == 0 || remaining <= 0 {
+	if len(items) == 0 {
 		return nil, nil
 	}
 
 	var articles []ArticleArgs
 	var triages []TriageBatchArgs
 	toArticleArgs := func(item userScanCandidate) ArticleArgs {
+		info := RecoveryInfo{
+			OriginalTime: time.Now().UnixMicro(),
+			Policy:       1,
+			Deferred:     remaining <= 0,
+		}
+		remaining--
 		return ArticleArgs{
+			RecoveryInfo:      info,
 			UserID:            userID,
 			ArticleID:         item.articleID,
 			SourceID:          item.sourceID,
@@ -901,8 +912,8 @@ func planUserDispatches(userID int64, items []userScanCandidate, remaining int, 
 	needsTriage := func(item userScanCandidate) bool {
 		return needsColdStartTriage(item.coldStart, item.filterMode, item.matchedHints)
 	}
-	if !allowTriage || (len(items) <= triageThreshold && !slices.ContainsFunc(items, needsTriage)) || remaining == 1 {
-		limit := min(len(items), remaining)
+	if !allowTriage || (len(items) <= triageThreshold && !slices.ContainsFunc(items, needsTriage)) {
+		limit := len(items)
 		if !allowTriage && len(items) > triageTopK {
 			limit = min(limit, triageTopK)
 		}
@@ -912,15 +923,14 @@ func planUserDispatches(userID int64, items []userScanCandidate, remaining int, 
 		return articles, nil
 	}
 
-	for start := 0; start < len(items) && remaining > 0; start += triageBatchSize {
+	for start := 0; start < len(items); start += triageBatchSize {
 		end := min(start+triageBatchSize, len(items))
 		chunk := items[start:end]
-		if (len(chunk) <= triageThreshold && !slices.ContainsFunc(chunk, needsTriage)) || remaining == 1 {
-			limit := min(len(chunk), remaining)
-			for _, item := range chunk[:limit] {
+		if len(chunk) <= triageThreshold && !slices.ContainsFunc(chunk, needsTriage) {
+			for _, item := range chunk {
 				articles = append(articles, toArticleArgs(item))
 			}
-			remaining -= limit
+
 			continue
 		}
 
@@ -940,13 +950,18 @@ func planUserDispatches(userID int64, items []userScanCandidate, remaining int, 
 		modelVersion := chunk[0].modelVersion
 		prefVersion := chunk[0].preferenceVersion
 		triages = append(triages, TriageBatchArgs{
+			RecoveryInfo: RecoveryInfo{
+				OriginalTime: time.Now().UnixMicro(),
+				Policy:       1,
+				Deferred:     remaining <= 0,
+			},
 			UserID:            userID,
 			ModelVersion:      modelVersion,
 			PreferenceVersion: prefVersion,
 			BatchKey:          triageBatchKey(userID, modelVersion, prefVersion, triageItems),
 			Items:             triageItems,
 		})
-		budgetCost := 1 + min(triageTopK, remaining-1, len(chunk))
+		budgetCost := 1 + min(triageTopK, len(chunk))
 		remaining -= budgetCost
 	}
 	return articles, triages

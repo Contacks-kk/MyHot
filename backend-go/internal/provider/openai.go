@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ type Completion struct {
 type Error struct {
 	Message             string
 	Retryable           bool
+	RetryAfter          time.Duration
 	definitiveRejection bool
 }
 
@@ -171,7 +173,21 @@ func validInlineImage(value string) bool {
 
 func readCompletion(resp *http.Response) (Completion, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Completion{}, &Error{Message: fmt.Sprintf("模型服务返回 HTTP %d", resp.StatusCode), Retryable: resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500, definitiveRejection: true}
+		var wait time.Duration
+		if resp.StatusCode == 429 {
+			raw := resp.Header.Get("Retry-After")
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				wait = time.Duration(min(n, 172800)) * time.Second
+			} else if at, err := http.ParseTime(raw); err == nil {
+				wait = time.Until(at)
+			}
+		}
+		return Completion{}, &Error{
+			Message:             fmt.Sprintf("模型服务返回 HTTP %d", resp.StatusCode),
+			Retryable:           resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500,
+			RetryAfter:          wait,
+			definitiveRejection: true,
+		}
 	}
 	const maxResponseBytes = 2 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))

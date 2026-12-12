@@ -36,6 +36,7 @@ import (
 	"aihot/backend-go/internal/feeds"
 	"aihot/backend-go/internal/ingest"
 	"aihot/backend-go/internal/interests"
+	"aihot/backend-go/internal/jobs"
 	"aihot/backend-go/internal/mailer"
 	"aihot/backend-go/internal/market"
 	"aihot/backend-go/internal/mcpapi"
@@ -90,6 +91,7 @@ type Server struct {
 	Feeds                 *feeds.Service
 	Discovery             *discovery.Service
 	Personal              *personal.Service
+	Recovery              *jobs.Service
 	Market                *market.Service
 	MarketHub             *market.Hub
 	Weather               *weather.Service
@@ -297,6 +299,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/me/feed", s.withUser(s.feed))
 	mux.HandleFunc("GET /api/me/feed/funnel", s.withUser(s.funnel))
 	mux.HandleFunc("GET /api/me/feed/funnel/items", s.withUser(s.funnelItems))
+	mux.HandleFunc("GET /api/me/model/health", s.withUser(s.modelHealth))
+	mux.HandleFunc("GET /api/me/hot/recovery", s.withUser(s.hotRecovery))
+	mux.HandleFunc("POST /api/me/hot/recovery", s.withUser(s.submitRecovery))
+	mux.HandleFunc("GET /api/me/hot/recovery/{jobId}", s.withUser(s.recoveryProgress))
 	mux.HandleFunc("GET /api/me/hot", s.withUser(s.hot))
 	mux.HandleFunc("GET /api/me/weather", s.withUser(s.getWeather))
 	mux.HandleFunc("GET /api/me/weather/locations", s.withUser(s.searchWeatherLocations))

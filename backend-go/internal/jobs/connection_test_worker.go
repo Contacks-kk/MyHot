@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,8 +13,8 @@ import (
 const ConnectionTestPrompt = `请只返回 JSON：{"ok":true,"message":"连接成功"}`
 
 type ConnectionTestArgs struct {
-	UserID           int64  `json:"userId"`
-	ReceiptID        int64  `json:"receiptId" river:"unique"`
+	UserID           int64  `json:"userId" river:"unique"`
+	ReceiptID        int64  `json:"receiptId"`
 	BaseURL          string `json:"baseUrl"`
 	Model            string `json:"model"`
 	APIKeyCiphertext string `json:"apiKeyCiphertext"`
@@ -31,7 +32,12 @@ func InsertConnectionTest(ctx context.Context, pool *pgxpool.Pool, args Connecti
 	if err != nil {
 		return err
 	}
-	_, err = client.Insert(ctx, args, &river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{ByArgs: true}})
+	opts := personalOpts(RecoveryInfo{}, 2)
+	opts.MaxAttempts = 1
+	result, err := client.Insert(ctx, args, opts)
+	if err == nil && result.UniqueSkippedAsDuplicate {
+		return errors.New("已有连接测试正在执行")
+	}
 	return err
 }
 

@@ -4,7 +4,8 @@ import { useState } from "react";
 import { data, Link, useLoaderData, useNavigate, useNavigation } from "react-router";
 import type { Route } from "./+types/user-hot";
 import { MediaThumbs } from "../features/feed/parts";
-import { userApiGet } from "../lib/user-api.server";
+import { RecoveryPanel, type RecoveryView } from "../features/feed/RecoveryPanel";
+import { userApiGet, userApiMe } from "../lib/user-api.server";
 import { useLocalePreference } from "../lib/local-state";
 import { getDict } from "../lib/i18n";
 import { PersonalFunnel, type FunnelView } from "../features/feed/PersonalFunnel";
@@ -53,7 +54,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   }
 
   // Read existing results and settings; opening the page never triggers model processing.
-  const [hot, funnel, model] = await Promise.all([
+  const [hot, funnel, model, recovery, user] = await Promise.all([
     userApiGet<{ items: HotItem[]; hasMore: boolean }>(request, `/api/me/hot?${selection}`),
     userApiGet<FunnelView>(request, "/api/me/feed/funnel").catch((error) => {
       if (request.signal.aborted) {
@@ -62,9 +63,13 @@ export async function loader({ request }: Route.LoaderArgs) {
       return null;
     }),
     userApiGet<{ configured: boolean }>(request, "/api/me/model"),
+    userApiGet<RecoveryView>(request, "/api/me/hot/recovery").catch(() => null),
+    userApiMe(request),
   ]);
   return {
     ...hot,
+    recovery,
+    csrf: user?.csrfToken ?? "",
     funnel,
     range,
     date,
@@ -89,7 +94,7 @@ function hostOf(url: string): string {
 
 /** Render the personal hotspot list with localized UI. */
 export default function UserHot() {
-  const { items, funnel, range, date, page, today, hasMore, configured } = useLoaderData<typeof loader>();
+  const { items, recovery, csrf, funnel, range, date, page, today, hasMore, configured } = useLoaderData<typeof loader>();
   const navigate = useNavigate();
   const navigation = useNavigation();
   const locale = useLocalePreference();
@@ -267,6 +272,7 @@ export default function UserHot() {
         </div>
       )}
 
+      {recovery && configured && <RecoveryPanel view={recovery} csrf={csrf} en={isEn} />}
       {funnel && <PersonalFunnel funnel={funnel} isEn={isEn} />}
 
       <div className={`editorial-list divide-y divide-line border-y border-line bg-surface px-4 sm:px-6 transition-opacity duration-200 ${isNavigating ? "opacity-50 pointer-events-none" : "opacity-100"}`}>

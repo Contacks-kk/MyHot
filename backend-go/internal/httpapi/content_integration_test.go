@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"aihot/backend-go/internal/config"
+	"aihot/backend-go/internal/jobs"
 )
 
 /** Verify recommendation eligibility, quotas, content visibility and private article access. */
@@ -247,6 +248,18 @@ func TestPersonalHotWindowOrderingAndHistoryIntegration(t *testing.T) {
 		token := seedTestUserSession(t, redisStore, id, "csrf", time.Hour)
 		clients = append(clients, authClient{handler: server.Handler(), cookie: testCookie(token), csrf: "csrf"})
 	}
+	if err := jobs.MigrateRiver(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	clients[0].request(t, "GET", "/api/me/model/health", nil, 200)
+	clients[0].request(t, "GET", "/api/me/hot/recovery", nil, 200)
+	clients[0].request(t, "GET", "/api/me/hot/recovery/999999999", nil, 404)
+	clients[0].request(t, "POST", "/api/me/hot/recovery", map[string]any{}, 400)
+	anonymous := authClient{handler: server.Handler()}
+	anonymous.request(t, "GET", "/api/me/hot/recovery", nil, 401)
+	noCSRF := clients[0]
+	noCSRF.csrf = ""
+	noCSRF.request(t, "POST", "/api/me/hot/recovery", map[string]any{}, 403)
 	if _, err := pool.Exec(ctx, "INSERT INTO user_source_subscriptions(user_id,source_id,name) VALUES($1,$2,'Content fixture')", users[0], source); err != nil {
 		t.Fatal(err)
 	}

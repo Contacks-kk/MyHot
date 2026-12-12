@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -376,8 +377,10 @@ func TestUserDailyModelCallLimitStopsExtraCalls(t *testing.T) {
 	worker := ArticleWorker{Service: service, Enabled: true}
 	for i := 0; i < 3; i++ {
 		id := f.article(t, fmt.Sprintf("quota_%d", i), fmt.Sprintf("OpenAI quota test %d", i), time.Now().Add(-time.Hour))
-		if err := worker.Work(ctx, articleJob(f.users[0], id, 1, 1)); err != nil {
-			t.Fatal(err)
+		err := worker.Work(ctx, articleJob(f.users[0], id, 1, 1))
+		var wait *river.JobSnoozeError
+		if i < 2 && err != nil || i == 2 && !errors.As(err, &wait) {
+			t.Fatalf("job %d quota wait: %v", i, err)
 		}
 	}
 	if calls != 2 {
@@ -1353,4 +1356,306 @@ func (s *shutdownAnalysisStub) Analyze(ctx context.Context, articleID string, _ 
 		Relevance: "pass", Selected: true, Score: &score, Category: &category, Tags: []string{"模型发布"}, Subjects: []string{},
 		TitleZh: "停机期间完成", SummaryZh: "模型分析结果已写入并发布。", Scope: "single",
 	}, ReceiptIDs: []int64{}, Reused: false}, nil
+}
+
+/** TestRecoveryAfterModelChange verifies ownership, explicit consent and concurrent duplicate suppression. */
+func TestRecoveryAfterModelChange(t *testing.T) {
+	f := fixture(t)
+	ctx := context.Background()
+	if err := MigrateRiver(ctx, f.pool); err != nil {
+		t.Fatal(err)
+	}
+	client, err := river.NewClient(riverpgxv5.New(f.pool), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := f.users[0]
+	id := f.article(t, "recovery", "OpenAI release", time.Now().Add(-time.Hour))
+	args := articleJob(user, id, 1, 1).Args
+	args.SourceID = f.source
+	inserted, err := client.Insert(ctx, args, personalOpts(RecoveryInfo{}, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := inserted.Job.ID
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(ctx, `DELETE FROM river_job WHERE args->>'userId'=$1`, fmt.Sprint(user))
+	})
+	var calls atomic.Int32
+	service := NewService(NewRepository(f.orm, f.pool), f.cfg, func(_ context.Context, cfg provider.Config, _ string) (provider.Completion, error) {
+		calls.Add(1)
+		if cfg.Model == "model-0" {
+			return provider.Completion{}, &provider.Error{
+				Message:   "模型服务返回 HTTP 502",
+				Retryable: true,
+			}
+		}
+		return provider.Completion{Text: `{"relevanceScore":92,"title":"已恢复","summary":"摘要"}`}, nil
+	})
+	if err = service.ProcessArticle(ctx, args, original, 1); err == nil {
+		t.Fatal("expected failure")
+	}
+	if _, err = client.JobCancel(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(ctx, `UPDATE user_model_configs SET model='updated',config_version=3,updated_at=now() WHERE user_id=$1`, user); err != nil {
+		t.Fatal(err)
+	}
+	view, err := service.Recovery(ctx, user, 1)
+	if err != nil || len(view.Items) != 1 || view.Items[0].State != "changed" || view.Health.Failed != 1 || view.Health.Used != 1 {
+		t.Fatalf("view=%+v err=%v", view, err)
+	}
+	if _, err = service.Recover(ctx, user, []int64{original}, 1); !errors.Is(err, ErrModelChanged) {
+		t.Fatalf("stale consent: %v", err)
+	}
+	if other, err := service.Recover(ctx, f.users[1], []int64{original}, 1); err != nil || other.Accepted != 0 {
+		t.Fatalf("ownership: %+v %v", other, err)
+	}
+	results := make(chan RecoveryResult, 2)
+	for range 2 {
+		go func() {
+			res, err := service.Recover(ctx, user, []int64{original}, 3)
+			if err != nil {
+				t.Error(err)
+			}
+			results <- res
+		}()
+	}
+	first, second := <-results, <-results
+	group := max(first.JobID, second.JobID)
+	if first.Accepted+second.Accepted != 1 || group == 0 {
+		t.Fatalf("duplicate: %+v %+v", first, second)
+	}
+	progress, err := service.RecoveryProgress(ctx, user, group)
+	if err != nil || progress.Pending != 1 {
+		t.Fatalf("progress=%+v %v", progress, err)
+	}
+	if _, err = service.RecoveryProgress(ctx, f.users[1], group); !errors.Is(err, ErrRecoveryMissing) {
+		t.Fatal("exposed private progress")
+	}
+	var child ArticleArgs
+	var childID int64
+	if err = f.pool.QueryRow(ctx, `SELECT id,args FROM river_job WHERE args->>'groupId'=$1`, fmt.Sprint(group)).Scan(&childID, &child); err != nil {
+		t.Fatal(err)
+	}
+	// Saving again between scheduling and execution must invalidate the old confirmation.
+	if _, err = f.pool.Exec(ctx, `UPDATE user_model_configs SET config_version=4,updated_at=now() WHERE user_id=$1`, user); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.ProcessArticle(ctx, child, childID, 1); err != nil || calls.Load() != 1 {
+		t.Fatal("stale consent caused a charge")
+	}
+	if _, err = client.JobCancel(ctx, childID); err != nil {
+		t.Fatal(err)
+	}
+	view, err = service.Recovery(ctx, user, 1)
+	if err != nil || len(view.Items) != 1 || view.Items[0].State != "changed" {
+		t.Fatalf("missing confirmation after concurrent edit: %+v %v", view, err)
+	}
+	next, err := service.Recover(ctx, user, []int64{childID}, 4)
+	if err != nil || next.Accepted != 1 {
+		t.Fatalf("new consent: %+v %v", next, err)
+	}
+	group = next.JobID
+	if err = f.pool.QueryRow(ctx, `SELECT id,args FROM river_job WHERE args->>'groupId'=$1`, fmt.Sprint(group)).Scan(&childID, &child); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.ProcessArticle(ctx, child, childID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.ProcessArticle(ctx, child, childID, 2); err != nil || calls.Load() != 2 {
+		t.Fatalf("unexpected duplicate: %v / %d", err, calls.Load())
+	}
+	progress, err = service.RecoveryProgress(ctx, user, group)
+	if err != nil || progress.Succeeded != 1 {
+		t.Fatalf("result=%+v %v", progress, err)
+	}
+	view, err = service.Recovery(ctx, user, 1)
+	if err != nil || len(view.Items) != 0 {
+		t.Fatalf("already resolved: %+v %v", view, err)
+	}
+}
+
+/** TestPersonalCircuitIsolation checks shared and fallback half-open behavior. */
+func TestPersonalCircuitIsolation(t *testing.T) {
+	ctx := context.Background()
+	test := func(t *testing.T, g *modelGate) {
+		now := time.Now()
+		for range 5 {
+			g.observe(ctx, 81, 2, time.Time{}, &provider.Error{
+				Message:   "模型服务返回 HTTP 502",
+				Retryable: true,
+			})
+		}
+		if _, err := g.admit(ctx, 81, 2, now); err == nil {
+			t.Fatal("gate should be open")
+		}
+		if _, err := g.admit(ctx, 81, 3, now); err != nil {
+			t.Fatal("blocked a separate configuration")
+		}
+		var probes atomic.Int32
+		var wg sync.WaitGroup
+		for range 5 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				lease, err := g.admit(ctx, 81, 2, now.Add(11*time.Minute))
+				if err == nil {
+					probes.Add(1)
+					if lease.IsZero() {
+						t.Error("missing probe")
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if probes.Load() != 1 {
+			t.Fatalf("probes=%d", probes.Load())
+		}
+		g.change(ctx, 81, 2, func(c *circuit) { *c = circuit{} })
+	}
+	t.Run("local", func(t *testing.T) { test(t, &modelGate{}) })
+	t.Run("shared", func(t *testing.T) {
+		raw := os.Getenv("MYHOT_TEST_REDIS_URL")
+		if raw == "" {
+			t.Skip("no local Redis")
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" && u.Hostname() != "::1" {
+			t.Fatal("local Redis required")
+		}
+		client, err := db.OpenRedis(ctx, raw, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		gate := &modelGate{client: client}
+		test(t, gate)
+		if gate.local != nil {
+			t.Fatal("unexpected fallback")
+		}
+	})
+}
+
+/** TestPersonalRetryAndScreening exercises the actual paid handoff and timeout boundaries. */
+func TestPersonalRetryAndScreening(t *testing.T) {
+	f := fixture(t)
+	ctx := context.Background()
+	if err := MigrateRiver(ctx, f.pool); err != nil {
+		t.Fatal(err)
+	}
+	user := f.users[0]
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(ctx, `DELETE FROM river_job WHERE args->>'userId'=$1`, fmt.Sprint(user))
+	})
+	client, err := river.NewClient(riverpgxv5.New(f.pool), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	service := NewService(NewRepository(f.orm, f.pool), f.cfg, func(_ context.Context, _ provider.Config, _ string) (provider.Completion, error) {
+		calls++
+		if calls == 1 {
+			return provider.Completion{}, &provider.Error{
+				Message:   "模型服务返回 HTTP 502",
+				Retryable: true,
+			}
+		}
+		if calls == 2 {
+			return provider.Completion{Text: `{"selected":[1,2,3,4,5,6]}`}, nil
+		}
+		return provider.Completion{Text: `{"relevanceScore":90,"title":"标题","summary":"摘要"}`}, nil
+	})
+	service.queue = client
+	batch := TriageBatchArgs{
+		RecoveryInfo:      RecoveryInfo{Policy: 1},
+		UserID:            user,
+		ModelVersion:      1,
+		PreferenceVersion: 1,
+		BatchKey:          f.prefix,
+	}
+	for i := range 7 {
+		title := fmt.Sprintf("OpenAI %d", i)
+		id := f.article(t, fmt.Sprintf("batch_%d", i), title, time.Now().Add(-time.Hour))
+		batch.Items = append(batch.Items, TriageCandidate{
+			ArticleID: id,
+			SourceID:  f.source,
+			Revision:  1,
+			Title:     title,
+		})
+	}
+	inserted, err := client.Insert(ctx, batch, personalOpts(batch.RecoveryInfo, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &river.Job[TriageBatchArgs]{
+		JobRow: inserted.Job,
+		Args:   batch,
+	}
+	worker := TriageBatchWorker{
+		Enabled: true,
+		Service: service,
+		Client:  client,
+	}
+	job.Attempt = 1
+	if err = worker.Work(ctx, job); err == nil || time.Until(worker.NextRetry(job)) < 59*time.Second {
+		t.Fatalf("missing backoff: %v", err)
+	}
+	if _, err = f.pool.Exec(ctx, `UPDATE articles SET published_at=now()-interval '49 hours' WHERE id=$1`, batch.Items[0].ArticleID); err != nil {
+		t.Fatal(err)
+	}
+	job.Attempt++
+	if err = worker.Work(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var stale bool
+	if err = f.pool.QueryRow(ctx, `SELECT count(*),coalesce(bool_or(args->>'articleId'=$2),false) FROM river_job WHERE kind='myhot_personal_article' AND args->>'userId'=$1`, fmt.Sprint(user), batch.Items[0].ArticleID).Scan(&count, &stale); err != nil || count != 5 || stale {
+		t.Fatalf("eligible top five: count=%d expired=%v err=%v", count, stale, err)
+	}
+	if err = worker.Work(ctx, job); err != nil || calls != 2 {
+		t.Fatalf("completed batch sent twice: %v, calls=%d", err, calls)
+	}
+	one := articleJob(user, batch.Items[1].ArticleID, 1, 1)
+	one.Args.SourceID = f.source
+	if err = service.ProcessArticle(ctx, one.Args, one.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.pool.Exec(ctx, `UPDATE user_source_subscriptions SET enabled=false WHERE user_id=$1`, user); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.ProcessArticle(ctx, ArticleArgs{
+		UserID:            user,
+		ModelVersion:      1,
+		PreferenceVersion: 1,
+		ArticleID:         batch.Items[2].ArticleID,
+		SourceID:          f.source,
+		Revision:          1,
+	}, one.ID+1, 1); err != nil || calls != 3 {
+		t.Fatalf("subscription check: %v calls=%d", err, calls)
+	}
+}
+
+/** TestInterruptedPersonalCall prevents re-billing when an earlier worker stopped after dispatch. */
+func TestInterruptedPersonalCall(t *testing.T) {
+	f := fixture(t)
+	ctx := context.Background()
+	article := f.article(t, "pending", "OpenAI", time.Now().Add(-time.Hour))
+	job := articleJob(f.users[0], article, 1, 1)
+	key := fmt.Sprintf("article:%d:%s:job:%d:attempt:1", f.users[0], article, job.ID)
+	if _, err := f.pool.Exec(ctx, `INSERT INTO user_model_call_receipts(user_id,logical_key,article_id,model,purpose,request_hash,status) VALUES($1,$2,$3,'fake','article','fake','pending')`, f.users[0], key, article); err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(NewRepository(f.orm, f.pool), f.cfg, func(context.Context, provider.Config, string) (provider.Completion, error) {
+		t.Fatal("unexpected model call")
+		return provider.Completion{}, nil
+	})
+	worker := ArticleWorker{
+		Service: service,
+		Enabled: true,
+	}
+	job.Attempt = 2
+	if err := worker.Work(ctx, job); err == nil || !strings.Contains(err.Error(), errUncertain.Error()) {
+		t.Fatalf("pending receipt: %v", err)
+	}
 }

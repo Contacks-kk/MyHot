@@ -67,6 +67,28 @@ const account = createServer((req,res)=>{
     return res.end(JSON.stringify({subject:"Fixture",categories:[],topicGroups:[],topics:[]}));
   }
   if(pathname==="/api/site/reports/daily") return res.end(JSON.stringify({kind:"daily",items:[]}));
+  if (pathname === "/api/me/model/health" || pathname === "/api/me/hot/recovery") {
+    const health = {
+      model: "test",
+      provider: "model.example.invalid",
+      version: 2,
+      state: user === "alice" ? "failed" : "completed",
+      used: 4,
+      limit: 100,
+      succeeded: 3,
+      failed: 1,
+      testSucceeded: 2,
+      testFailed: 0,
+      lastError: user === "alice" ? "模型服务返回 HTTP 502" : "",
+    };
+    return res.end(JSON.stringify(pathname.endsWith("/health") ? health : {
+      health,
+      items: [],
+      singles: user === "alice" ? 2 : 0,
+      batches: 0,
+      hasMore: false,
+    }));
+  }
   if(pathname==="/api/me/model")return res.end(JSON.stringify({configured:true,baseUrl:"https://model.example.invalid/v1",model:"test",apiKeySet:true}));
   if(pathname==="/api/me/interests")return res.end(JSON.stringify({keywords:["AI"],entityIds:[],labelIds:[]}));
   if(pathname==="/api/me/sources")return res.end(JSON.stringify({sources:[
@@ -222,6 +244,21 @@ test("personal article details distinguish followed sources from archived person
     assert.ok(!$("main").text().includes("来自推荐信源"));
     assert.equal($("button").filter((_, element) => $(element).text().includes("关注此信源")).length, headers === bob ? 1 : 0);
   }
+});
+
+test("model incidents are private, and test connections do not inflate business success rates", async () => {
+  const hot = await fetch(origin + "/hot", { headers: alice });
+  privateResponse(hot);
+  const text = cheerio.load(await hot.text())("main").text();
+  assert.match(text, /2 篇文章/);
+  assert.match(text, /查看详情与重试/);
+  const other = await fetch(origin + "/hot", { headers: { Cookie: "myhot_session=bob" } });
+  assert.doesNotMatch(cheerio.load(await other.text())("main").text(), /查看详情与重试/);
+  const model = await fetch(origin + "/model", { headers: alice });
+  privateResponse(model);
+  const stats = cheerio.load(await model.text())("main").text();
+  assert.match(stats, /75%/);
+  assert.match(stats, /HTTP 502/);
 });
 
 test("unified hotspots carry today's funnel, date controls, and the requested desktop and mobile navigation", async () => {

@@ -66,7 +66,7 @@ func main() {
 	}
 
 	// 包级构造创建river.Client
-	client, err := jobs.NewClient(ctx, pool, orm, cfg, entities, publication, provider.Chat, topicDefinitions)
+	client, err := jobs.NewClient(ctx, pool, orm, cfg, entities, publication, provider.Chat, topicDefinitions, redisClient)
 	if err != nil {
 		log.Fatal(err)
 	}

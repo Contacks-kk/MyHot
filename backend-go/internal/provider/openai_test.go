@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUserMessageContentAddsOnlyValidatedInlineImages(t *testing.T) {
@@ -44,10 +45,17 @@ func TestUserMessageContentAddsOnlyValidatedInlineImages(t *testing.T) {
 
 func TestCompletionErrorsDoNotExposeProviderBody(t *testing.T) {
 	for _, code := range []int{301, 400, 401, 429, 502} {
-		_, err := readCompletion(&http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("secret-provider-key"))})
+		_, err := readCompletion(&http.Response{
+			StatusCode: code,
+			Header:     http.Header{"Retry-After": []string{"180"}},
+			Body:       io.NopCloser(strings.NewReader("secret-provider-key")),
+		})
 		var safe *Error
 		if !errors.As(err, &safe) || strings.Contains(err.Error(), "secret") {
 			t.Fatalf("status %d: unsafe error %v", code, err)
+		}
+		if code == 429 && safe.RetryAfter != 3*time.Minute {
+			t.Fatalf("Retry-After ignored: %v", safe.RetryAfter)
 		}
 		wantRetry := code == 429 || code == 502
 		if safe.Retryable != wantRetry {

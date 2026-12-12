@@ -101,6 +101,7 @@ type articleInput struct {
 }
 
 type dailyModel struct {
+	Version      int    `gorm:"column:config_version"`
 	EncryptedKey string `gorm:"column:api_key_ciphertext"`
 	BaseURL      string `gorm:"column:base_url"`
 	Model        string `gorm:"column:model"`
@@ -477,6 +478,9 @@ func (r *Repository) ArticleInput(
 		WHERE u.id = ?
 			AND u.verified_at IS NOT NULL
 			AND m.config_version = ?
+			AND (?=0 OR a.revision=?)
+			AND coalesce(a.published_at,a.discovered_at) BETWEEN now()-interval '48 hours' AND now()
+			AND (?::bigint=0 OR current_sub.activated_at<=to_timestamp(?::bigint / 1000000.0))
 			AND coalesce(ui.preference_version, 1) = ?
 			AND EXISTS (
 				SELECT 1
@@ -495,14 +499,14 @@ func (r *Repository) ArticleInput(
 							AND ad.discovered_at >= greatest(
 								u.created_at,
 								u.verified_at,
-								m.updated_at,
+								CASE WHEN ? THEN u.created_at ELSE m.updated_at END,
 								coalesce(ui.updated_at, u.created_at),
 								sub.activated_at
 							)
 						)
 					)
 			)
-	`, args.FilterMode, args.ArticleID, args.SourceID, args.UserID, args.ModelVersion, args.PreferenceVersion, args.SourceID, args.SourceID, args.ColdStart, args.ColdStart).Scan(&value)
+	`, args.FilterMode, args.ArticleID, args.SourceID, args.UserID, args.ModelVersion, args.Revision, args.Revision, args.OriginalTime, args.OriginalTime, args.PreferenceVersion, args.SourceID, args.SourceID, args.ColdStart, args.ColdStart, args.OriginalID > 0 && args.ConfirmedVersion == args.ModelVersion).Scan(&value)
 
 	if result.Error != nil {
 		return articleInput{}, result.Error
@@ -528,14 +532,8 @@ func (r *Repository) StartReceiptWithQuota(ctx context.Context, userID int64, pu
 		if int(used) >= dailyLimit {
 			return errDailyQuotaReached
 		}
-		return tx.Raw(`INSERT INTO user_model_call_receipts(user_id,logical_key,purpose,article_id,model,status,request_hash) VALUES(?,?,?,NULLIF(?,''),?,'pending',?) ON CONFLICT(logical_key) DO UPDATE SET status='pending',error=NULL,completed_at=NULL,usage=NULL,model=excluded.model,request_hash=excluded.request_hash RETURNING id`, userID, logicalKey, purpose, articleID, modelName, requestHash).Row().Scan(&id)
+		return tx.Raw(`INSERT INTO user_model_call_receipts(user_id,logical_key,purpose,article_id,model,status,request_hash) VALUES(?,?,?,NULLIF(?,''),?,'pending',?) ON CONFLICT(logical_key) DO NOTHING RETURNING id`, userID, logicalKey, purpose, articleID, modelName, requestHash).Row().Scan(&id)
 	})
-	return id, err
-}
-
-func (r *Repository) StartReceipt(ctx context.Context, userID int64, purpose, articleID, modelName, logicalKey, requestHash string) (int64, error) {
-	var id int64
-	err := r.orm.WithContext(ctx).Raw(`INSERT INTO user_model_call_receipts(user_id,logical_key,purpose,article_id,model,status,request_hash) VALUES(?,?,?,NULLIF(?,''),?,'pending',?) ON CONFLICT(logical_key) DO UPDATE SET status='pending',error=NULL,completed_at=NULL,usage=NULL,model=excluded.model,request_hash=excluded.request_hash RETURNING id`, userID, logicalKey, purpose, articleID, modelName, requestHash).Row().Scan(&id)
 	return id, err
 }
 
@@ -586,7 +584,7 @@ func (r *Repository) DailyReportExists(ctx context.Context, userID int64, date s
 
 func (r *Repository) DailyModel(ctx context.Context, userID int64) (dailyModel, error) {
 	var value dailyModel
-	result := r.orm.WithContext(ctx).Raw(`SELECT m.api_key_ciphertext,m.base_url,m.model FROM user_model_configs m JOIN user_accounts u ON u.id=m.user_id WHERE m.user_id=? AND u.verified_at IS NOT NULL`, userID).Scan(&value)
+	result := r.orm.WithContext(ctx).Raw(`SELECT m.api_key_ciphertext,m.base_url,m.model,m.config_version FROM user_model_configs m JOIN user_accounts u ON u.id=m.user_id WHERE m.user_id=? AND u.verified_at IS NOT NULL`, userID).Scan(&value)
 	if result.Error != nil {
 		return dailyModel{}, result.Error
 	}

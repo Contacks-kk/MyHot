@@ -217,6 +217,7 @@ func New(cfg config.Config, db *pgxpool.Pool, orm *gorm.DB, entities map[string]
 	server.Feedback.SetForwardEnqueuer(func(ctx context.Context, id int64) error {
 		return jobs.InsertFeedbackForward(ctx, db, id)
 	})
+	server.Recovery = jobs.NewService(jobs.NewRepository(orm, db), cfg, nil)
 	server.Personal = personal.NewService(personal.NewRepository(orm), cfg, entities)
 	server.InterestLabels = tagging.NewService(tagging.NewRepository(orm), nil, nil)
 	server.EnqueueManualDaily = func(ctx context.Context, userID int64) (int64, error) {
@@ -312,6 +313,9 @@ func (s *Server) AttachAccountRedis(client *redis.Client) {
 
 	if s.Accounts != nil {
 		s.Accounts.SetSessionStore(account.NewRedisSessionStore(client))
+		if s.Recovery != nil {
+			s.Recovery.SetRecoveryRedis(client)
+		}
 	}
 	if target, ok := s.Health.(interface{ SetRedis(*redis.Client) }); ok {
 		target.SetRedis(client)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/redis/go-redis/v9"
 	"io"
 	"log"
 	"log/slog"
@@ -60,7 +61,19 @@ import (
 	"gorm.io/gorm"
 )
 
+type RecoveryInfo struct {
+	OriginalTime     int64 `json:"originalTime,omitempty"`
+	retryTime        time.Time
+	Policy           int    `json:"policy,omitempty"`
+	OriginalID       int64  `json:"originalId,omitempty"`
+	GroupID          int64  `json:"groupId,omitempty"`
+	ConfirmedVersion int    `json:"confirmedVersion,omitempty"`
+	Origin           string `json:"origin,omitempty"`
+	Deferred         bool   `json:"deferred,omitempty"`
+}
+
 type ArticleArgs struct {
+	RecoveryInfo
 	SourceID          string `json:"sourceId,omitempty"`
 	UserID            int64  `json:"userId" river:"unique"`
 	ArticleID         string `json:"articleId" river:"unique"`
@@ -87,6 +100,7 @@ type TriageCandidate struct {
 
 // TriageBatchArgs represents a user-scoped Stage 2 batch triage LLM call.
 type TriageBatchArgs struct {
+	RecoveryInfo
 	UserID            int64             `json:"userId" river:"unique"`
 	ModelVersion      int               `json:"modelVersion"`
 	PreferenceVersion int               `json:"preferenceVersion"`
@@ -210,11 +224,11 @@ func (w *ScanWorker) Work(ctx context.Context, _ *river.Job[ScanArgs]) error {
 	return w.Service.ScanWithTriage(
 		ctx,
 		func(ctx context.Context, tx pgx.Tx, args ArticleArgs) error {
-			_, err := w.Client.InsertTx(ctx, tx, args, &river.InsertOpts{Priority: 3, MaxAttempts: 5, UniqueOpts: river.UniqueOpts{ByArgs: true}})
+			_, err := w.Client.InsertTx(ctx, tx, args, personalOpts(args.RecoveryInfo, 3))
 			return err
 		},
 		func(ctx context.Context, tx pgx.Tx, args TriageBatchArgs) error {
-			_, err := w.Client.InsertTx(ctx, tx, args, &river.InsertOpts{Priority: 2, MaxAttempts: 5, UniqueOpts: river.UniqueOpts{ByArgs: true}})
+			_, err := w.Client.InsertTx(ctx, tx, args, personalOpts(args.RecoveryInfo, 2))
 			return err
 		},
 	)
@@ -225,17 +239,32 @@ func (w *TriageBatchWorker) Work(ctx context.Context, job *river.Job[TriageBatch
 	if !w.Enabled {
 		return river.JobSnooze(5 * time.Minute)
 	}
-	return callJobError(w.Service.ProcessTriageBatch(ctx, job.Args, job.ID, job.Attempt, func(ctx context.Context, args ArticleArgs) error {
-		_, err := w.Client.Insert(ctx, args, &river.InsertOpts{Priority: 3, MaxAttempts: 5, UniqueOpts: river.UniqueOpts{ByArgs: true}})
+	until, err := w.Service.repository.retryDeadline(ctx, job.ID, job.Args.UserID, job.Args.Items)
+	if err != nil {
+		return callJobError(err)
+	}
+	if until.IsZero() || !until.After(time.Now()) {
+		return nil
+	}
+	return retryDecision(w.Service.ProcessTriageBatch(ctx, job.Args, job.ID, job.Attempt, func(ctx context.Context, args ArticleArgs) error {
+		_, err := w.Client.Insert(ctx, args, personalOpts(args.RecoveryInfo, 3))
 		return err
-	}))
+	}), job.Attempt, until, &job.Args.retryTime)
 }
 
 func (w *ArticleWorker) Work(ctx context.Context, job *river.Job[ArticleArgs]) error {
 	if !w.Enabled {
 		return river.JobSnooze(5 * time.Minute)
 	}
-	return callJobError(w.Service.ProcessArticle(ctx, job.Args, job.ID, job.Attempt))
+	until, err := w.Service.repository.retryDeadline(ctx, job.ID, job.Args.UserID, []TriageCandidate{{ArticleID: job.Args.ArticleID}})
+	if err != nil {
+		return callJobError(err)
+	}
+	if until.IsZero() || !until.After(time.Now()) {
+		return nil
+	}
+	err = w.Service.ProcessArticle(ctx, job.Args, job.ID, job.Attempt)
+	return retryDecision(err, job.Attempt, until, &job.Args.retryTime)
 }
 
 func (w *DailyScanWorker) Work(ctx context.Context, _ *river.Job[DailyScanArgs]) error {
@@ -243,7 +272,14 @@ func (w *DailyScanWorker) Work(ctx context.Context, _ *river.Job[DailyScanArgs])
 		return nil
 	}
 	return w.Service.ScheduleDailyReports(ctx, func(ctx context.Context, args DailyArgs) error {
-		_, err := w.Client.Insert(ctx, args, &river.InsertOpts{Priority: 2, MaxAttempts: 5, UniqueOpts: river.UniqueOpts{ByArgs: true}})
+		_, err := w.Client.Insert(ctx, args, &river.InsertOpts{
+			Priority:    2,
+			MaxAttempts: 1,
+			UniqueOpts: river.UniqueOpts{
+				ByArgs:  true,
+				ByState: append(rivertype.UniqueOptsByStateDefault(), rivertype.JobStateCancelled, rivertype.JobStateDiscarded),
+			},
+		})
 		return err
 	})
 }
@@ -460,7 +496,7 @@ func dailyScanInsertOpts() *river.InsertOpts {
 }
 
 /** NewClient assembles the River worker client and schedules. */
-func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config.Config, entities map[string]interests.Entity, publication interests.PublicationSettings, chat provider.ChatFunc, topicDefinitions []topics.Definition) (*river.Client[pgx.Tx], error) {
+func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config.Config, entities map[string]interests.Entity, publication interests.PublicationSettings, chat provider.ChatFunc, topicDefinitions []topics.Definition, redisClients ...*redis.Client) (*river.Client[pgx.Tx], error) {
 	if err := MigrateRiver(ctx, pool); err != nil {
 		return nil, err
 	}
@@ -470,6 +506,9 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config
 		return nil, err
 	}
 	service := NewService(repository, cfg, chat)
+	if len(redisClients) > 0 {
+		service.SetRecoveryRedis(redisClients[0])
+	}
 	service.SetEntities(entities)
 	modelCatalog, err := adminmodels.LoadCatalog()
 	if err != nil {
@@ -603,9 +642,9 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config
 	if err != nil {
 		return nil, err
 	}
-	scanWorker := &ScanWorker{Service: service, Enabled: cfg.PersonalizationEnabled}
+	scanWorker := &ScanWorker{Service: service, Enabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled}
 	triageBatchWorker := &TriageBatchWorker{Service: service, Enabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled}
-	dailyScanWorker := &DailyScanWorker{Service: service, Enabled: cfg.PersonalizationEnabled}
+	dailyScanWorker := &DailyScanWorker{Service: service, Enabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled}
 	translationScanWorker := &TranslationScanWorker{Service: translationService, DB: orm}
 	materialService := materials.NewService(materials.NewRepository(orm))
 	materialService.SetSourceAttributor(materials.NewAttributionRepository(pool, publicationRepository))
@@ -807,11 +846,12 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config
 		river.AddWorker(workers, sourceRepublishScanWorker)
 		river.AddWorker(workers, &SourceRepublishWorker{Service: sourceRepublishService, HotRanking: hotRankingService, DB: orm})
 	}
+	river.AddWorker(workers, &RecoveryWorker{Service: service})
 	river.AddWorker(workers, &ArticleWorker{Service: service, Enabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled})
 	river.AddWorker(workers, &ManualDailyWorker{Service: service, Enabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled})
 	river.AddWorker(workers, scanWorker)
 	river.AddWorker(workers, triageBatchWorker)
-	river.AddWorker(workers, &DailyWorker{Service: service, Enabled: cfg.PersonalizationEnabled})
+	river.AddWorker(workers, &DailyWorker{Service: service, Enabled: cfg.PersonalizationEnabled && cfg.ModelCallsEnabled})
 	river.AddWorker(workers, &ConnectionTestWorker{Service: service})
 	river.AddWorker(workers, dailyScanWorker)
 	river.AddWorker(workers, translationScanWorker)
@@ -984,10 +1024,20 @@ func NewClient(ctx context.Context, pool *pgxpool.Pool, orm *gorm.DB, cfg config
 	if sourceScanWorker.Naming != nil {
 		queues["source_naming"] = river.QueueConfig{MaxWorkers: 1}
 	}
-	client, err := river.NewClient(driver, &river.Config{Queues: queues, Workers: workers, Logger: newWorkerLogger(log.Writer()), JobTimeout: 75 * time.Second, RescueStuckJobsAfter: retention.StuckRunGrace, PeriodicJobs: periodicJobs})
+	client, err := river.NewClient(driver, &river.Config{
+		Queues:               queues,
+		Workers:              workers,
+		Logger:               newWorkerLogger(log.Writer()),
+		JobTimeout:           75 * time.Second,
+		RescueStuckJobsAfter: retention.StuckRunGrace,
+		PeriodicJobs:         periodicJobs,
+		// Terminal failures remain addressable for the full personal recovery window.
+		CancelledJobRetentionPeriod: 49 * time.Hour,
+	})
 	if err != nil {
 		return nil, err
 	}
+	service.queue = client
 	scanWorker.Client = client
 	triageBatchWorker.Client = client
 	pipelineEffects.client = client
